@@ -88,11 +88,11 @@ class PartyManager {
       }
     });
   }
-  async create(member, privateParty, invitee) {
+  async create(member, privateParty, invitee, explicitName = null) {
     const guild = member.guild;
     const sourceChannelId = member.voice.channelId;
     const lobby = await this.lobby(guild);
-    if (!privateParty && (sourceChannelId !== lobby.id || member.voice.channelId !== sourceChannelId)) return null;
+    if (!explicitName && !privateParty && (sourceChannelId !== lobby.id || member.voice.channelId !== sourceChannelId)) return null;
     const parent = this.config.partyCategoryId || lobby.parentId || null;
     if (parent) {
       const category = await guild.channels.fetch(parent);
@@ -101,14 +101,14 @@ class PartyManager {
     const existing = this.db.prepare('SELECT * FROM voice_parties WHERE guild_id = ? AND owner_id = ?').all(guild.id, member.id);
     if (existing.length) {
       const row = existing[0];
-      if (!privateParty && !row.private && row.channel_id) {
+      if (!explicitName && !privateParty && !row.private && row.channel_id) {
         const channel = await guild.channels.fetch(row.channel_id);
         if (channel && member.voice.channelId === sourceChannelId) await member.voice.setChannel(channel);
         return channel;
       }
       throw new PartyError('You already own a party. Join it before managing it.');
     }
-    if (!privateParty && (sourceChannelId !== lobby.id || member.voice.channelId !== sourceChannelId)) return null;
+    if (!explicitName && !privateParty && (sourceChannelId !== lobby.id || member.voice.channelId !== sourceChannelId)) return null;
     const id = randomUUID();
     const marker = `party-${id}`;
     const configuredNames = (this.config.partyNames || []).map(name => String(name).replace(/[\p{Cc}]/gu, ' ').trim().slice(0, 100)).filter(Boolean);
@@ -116,15 +116,15 @@ class PartyManager {
     const name = this.db.transaction(() => {
       const cursor = this.db.prepare('SELECT cursor FROM voice_party_names WHERE guild_id = ?').get(guild.id)?.cursor || 0;
       this.db.prepare('INSERT INTO voice_parties (id,guild_id,owner_id,private,created_at) VALUES (?,?,?,?,?)').run(id, guild.id, member.id, privateParty ? 1 : 0, 0);
-      this.db.prepare('INSERT INTO voice_party_names (guild_id,cursor) VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET cursor = excluded.cursor').run(guild.id, (cursor + 1) % names.length);
-      return names[cursor % names.length];
+      if (!explicitName) this.db.prepare('INSERT INTO voice_party_names (guild_id,cursor) VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET cursor = excluded.cursor').run(guild.id, (cursor + 1) % names.length);
+      return explicitName || names[cursor % names.length];
     })();
     let role;
     if (privateParty) {
       role = await guild.roles.create({ name: marker, permissions: [], mentionable: false, hoist: false, reason: 'Private party' });
       this.db.prepare('UPDATE voice_parties SET role_id = ? WHERE id = ?').run(role.id, id);
       await member.roles.add(role);
-      await invitee.roles.add(role);
+      if (invitee) await invitee.roles.add(role);
     }
     const bot = guild.members.me || await guild.members.fetchMe();
     const allow = [P.ViewChannel, P.Connect, P.Speak];
@@ -143,11 +143,11 @@ class PartyManager {
     if (sourceChannelId && member.voice.channelId === sourceChannelId) {
       try { await member.voice.setChannel(channel); }
       catch (error) {
-        if (!privateParty) throw error;
+        if (!privateParty && !explicitName) throw error;
         console.error('[party] owner move failed', id, error.code || error.message);
       }
     }
-    if (privateParty && !sourceChannelId) this.db.prepare('UPDATE voice_parties SET created_at = ? WHERE id = ?').run(Date.now(), id);
+    if (!sourceChannelId) this.db.prepare('UPDATE voice_parties SET created_at = ? WHERE id = ?').run(Date.now(), id);
     return channel;
   }
   async lobby(guild) {
@@ -171,6 +171,14 @@ class PartyManager {
       if (!interaction.guild) throw new PartyError('Use this command in the server.');
       await this.lobby(interaction.guild);
       const member = await interaction.guild.members.fetch(interaction.user.id);
+      if (interaction.options.getSubcommand() === 'create') {
+        const name = interaction.options.getString('name', true).trim();
+        const privacy = interaction.options.getString('private') ?? 'false';
+        if (!name || name.length > 100 || /[\p{Cc}]/u.test(name)) throw new PartyError('Use a name between 1 and 100 characters without control characters.');
+        if (!['true', 'false'].includes(privacy)) throw new PartyError('Choose true or false for private.');
+        const channel = await this.create(member, privacy === 'true', null, name);
+        return `Party created in <#${channel.id}>.`;
+      }
       const row = this.db.prepare('SELECT * FROM voice_parties WHERE channel_id = ?').get(member.voice.channelId || '');
       if (row && row.owner_id !== member.id) throw new PartyError('Only the party owner can manage this party.');
       if (interaction.options.getSubcommand() === 'set-name') {

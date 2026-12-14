@@ -533,6 +533,9 @@ const partyCommand = new SlashCommandBuilder()
   .setName('party')
   .setDescription('Create and manage voice parties')
   .setContexts(InteractionContextType.Guild)
+  .addSubcommand(command => command.setName('create').setDescription('Create a named voice party')
+    .addStringOption(option => option.setName('name').setDescription('Party name').setRequired(true).setMinLength(1).setMaxLength(100))
+    .addStringOption(option => option.setName('private').setDescription('Make the party private (default false)').setAutocomplete(true)))
   .addSubcommand(command => command.setName('set-name').setDescription('Rename your current party')
     .addStringOption(option => option.setName('name').setDescription('Party name').setRequired(true).setMinLength(1).setMaxLength(100)))
   .addSubcommand(command => command.setName('invite').setDescription('Start a private party or invite someone to yours')
@@ -576,6 +579,14 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
+    if (interaction.isAutocomplete() && interaction.commandName === 'party') {
+      const focused = interaction.options.getFocused(true);
+      const choices = focused.name === 'private'
+        ? ['false', 'true'].filter(value => value.startsWith(String(focused.value).toLowerCase())).map(value => ({ name: value, value }))
+        : [];
+      await interaction.respond(choices);
+      return;
+    }
     if (interaction.isChatInputCommand() && interaction.commandName === 'party') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       try {

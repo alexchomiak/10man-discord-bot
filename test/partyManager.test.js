@@ -162,3 +162,23 @@ test('cleanup skips a disconnected shard even when SDK readiness remains true', 
   await manager.cleanup();
   assert.equal(deleted, true);
 });
+
+
+test('named create defaults public, supports private and leaves the default cursor untouched', async t => {
+  const fixture = partyFixture();
+  const manager = new PartyManager({ sqlitePath: ':memory:', partyLobbyChannelId: '100' });
+  await manager.start(fixture.client);
+  t.after(() => manager.close());
+  for (const [id, privacy] of [['public-owner', null], ['private-owner', 'true']]) {
+    const owner = fixture.member(id);
+    const message = await manager.handleCommand({ guild: fixture.guild, user: { id },
+      options: { getSubcommand: () => 'create', getString: key => key === 'name' ? 'Movie Night' : privacy } });
+    assert.match(message, /Party created/);
+    assert.equal(fixture.created.at(-1).name, 'Movie Night');
+    assert.equal(owner.grants.length, privacy ? 1 : 0);
+  }
+  assert.equal(manager.db.prepare('SELECT count(*) AS n FROM voice_party_names').get().n, 0);
+  const owner = fixture.member('lobby-owner', '100');
+  await manager.handleVoiceStateUpdate({ channelId: null }, { channelId: '100', member: owner });
+  assert.equal(fixture.created.at(-1).name, 'Alpha');
+});
