@@ -11,6 +11,7 @@ const {
   InteractionContextType,
   MessageFlags
 } = require('discord.js');
+const { PartyManager, PartyError } = require('./partyManager');
 const { DraftManager } = require('./draftManager');
 const { NotificationManager } = require('./notificationManager');
 const { AudioManager } = require('./audioManager');
@@ -49,6 +50,10 @@ const config = {
     .filter(Boolean))],
   keepGlobalCommands: process.env.KEEP_GLOBAL_COMMANDS === 'true',
   minPlayers: Number.parseInt(process.env.MIN_PLAYERS || '4', 10),
+  partyLobbyChannelId: process.env.PARTY_LOBBY_CHANNEL_ID || null,
+  partyCategoryId: process.env.PARTY_CATEGORY_ID || null,
+  partyNames: (process.env.PARTY_NAMES || '').split(',').map(name => name.trim()).filter(Boolean),
+  partyCleanupIntervalMinutes: process.env.PARTY_CLEANUP_INTERVAL_MINUTES || '15',
   teamCategoryId: process.env.TEAM_CATEGORY_ID || null,
   teamNames: (process.env.TEAM_NAMES || '')
     .split(',')
@@ -242,6 +247,7 @@ async function getInvokerVoiceMembers(interaction) {
   return voiceChannel.members.filter((voiceMember) => !voiceMember.user.bot);
 }
 
+const partyManager = new PartyManager(config);
 const audioManager = new AudioManager(config);
 const playerManager = new PlayerManager(config);
 const draftManager = new DraftManager(audioManager, playerManager);
@@ -523,12 +529,22 @@ const audioStatusCommand = new SlashCommandBuilder()
   .setContexts(InteractionContextType.Guild)
   .setDMPermission(false);
 
+const partyCommand = new SlashCommandBuilder()
+  .setName('party')
+  .setDescription('Create and manage voice parties')
+  .setContexts(InteractionContextType.Guild)
+  .addSubcommand(command => command.setName('set-name').setDescription('Rename your current party')
+    .addStringOption(option => option.setName('name').setDescription('Party name').setRequired(true).setMinLength(1).setMaxLength(100)))
+  .addSubcommand(command => command.setName('invite').setDescription('Start a private party or invite someone to yours')
+    .addUserOption(option => option.setName('user').setDescription('Person to invite').setRequired(true)));
+
 function registerClientListeners(client) {
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
+  void partyManager.start(readyClient).catch(error => console.error('Failed to initialize voice parties:', error));
 
   try {
-    const commands = [teamDraftCommand, teamDraftMockCommand, linkCommand, unlinkCommand, getInfoCommand, refreshCommand, refreshVoiceCommand, leaderboardCommand, refreshLeaderboardCommand, draftStatusCommand, draftCancelCommand, draftCleanupCommand, returnToVoiceCommand, buildVersionCommand, testLobbyMusicCommand, testTtsCommand, announceCommand, resetAnnounceTimerCommand, removeAnnouncementCommand, audioStatusCommand, streamCommand, playerCommand, setStreamNameCommand];
+    const commands = [partyCommand, teamDraftCommand, teamDraftMockCommand, linkCommand, unlinkCommand, getInfoCommand, refreshCommand, refreshVoiceCommand, leaderboardCommand, refreshLeaderboardCommand, draftStatusCommand, draftCancelCommand, draftCleanupCommand, returnToVoiceCommand, buildVersionCommand, testLobbyMusicCommand, testTtsCommand, announceCommand, resetAnnounceTimerCommand, removeAnnouncementCommand, audioStatusCommand, streamCommand, playerCommand, setStreamNameCommand];
 
     if (config.guildIds.length > 0) {
       if (!config.keepGlobalCommands) {
@@ -560,6 +576,17 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
+    if (interaction.isChatInputCommand() && interaction.commandName === 'party') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      try {
+        const message = await partyManager.handleCommand(interaction);
+        await interaction.editReply({ content: message });
+      } catch (error) {
+        console.error('Party command failed:', error);
+        await interaction.editReply({ content: error instanceof PartyError ? error.message : 'Unable to manage this party. Check that the bot can manage channels, move members and manage party roles, then try again.' });
+      }
+      return;
+    }
     if (interaction.isAutocomplete() && await handleStreamAutocomplete(interaction, streamBroker)) return;
     if (interaction.isButton() && await handleStreamButton(interaction, streamBroker, config.streamAllowedUserIds)) return;
     if (interaction.isChatInputCommand() && await handleStreamCommand(interaction, streamBroker, config.streamAllowedUserIds)) return;
@@ -858,6 +885,7 @@ client.on(Events.Raw, (packet) => {
 });
 
 client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
+  void partyManager.handleVoiceStateUpdate(oldState, newState).catch(error => console.error('Party voice update failed:', error));
   try {
     await draftManager.handleVoiceStateUpdate(oldState, newState);
     await announcementManager.handleVoiceStateUpdate(oldState, newState);
@@ -879,6 +907,7 @@ const stopGatewayLogin = require('./discordGatewayHealth').loginDiscordWithRetry
 });
 
 async function shutdown() {
+  await partyManager.close().catch(error => console.error('Party shutdown failed:', error));
   await stopGatewayLogin().catch(error => {
     console.error('[discord-gateway] shutdown failed:', error?.code || error?.name || 'Error');
   });

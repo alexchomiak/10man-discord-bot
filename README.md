@@ -402,3 +402,11 @@ from Discord requests; those sources use the safe worker avatar when available.
 Unavailable external artwork also uses that avatar as its large-image fallback.
 
 Set `STREAM_BRAND_TITLE=Chomirack` in the container environment to customize the dashboard, browser title, and stream artwork. It defaults to `Chomirack`; blank values use that default. Restart the container after changes; no web rebuild is required. Set the same value on separately hosted workers. Display names are trimmed to 100 characters and control characters are removed.
+
+### Voice parties
+
+Create a voice channel such as “Start a Party” and set `PARTY_LOBBY_CHANNEL_ID` to its ID. Joining it creates a public voice party and moves you into it. Set `PARTY_CATEGORY_ID` to a category you create, or leave it empty to use the lobby’s category. Put “Start a Party” in that category to place generated parties immediately below it, ahead of the other voice channels. If the configured category is separate from the lobby, generated parties appear at the top of that category. The feature operates in the configured lobby’s server. Set `PARTY_NAMES` to comma-separated default names, such as `Alpha,Bravo,Charlie,Delta`. New parties cycle through those names in order, continuing across bot restarts. When empty, the defaults are Alpha, Bravo, Charlie and Delta.
+
+Use `/party set-name name` to rename a party you own. Use `/party invite user` to start a private party, or invite another person to your existing private party. You can create a private party while outside voice. When you are already in voice, the bot moves you into the new party. Each person can own one active party. Public parties stay public; leave your existing party and allow cleanup before creating a private one. Invited members receive the party’s role, granting visibility and voice access. Discord administrators can still see private channels.
+
+The bot needs View Channels, Connect, Move Members, Manage Channels and Manage Roles. Its role must be above the party roles it manages. Party records persist in the configured SQLite data file. Empty parties enter cleanup and are checked every `PARTY_CLEANUP_INTERVAL_MINUTES` (default 15). Cleanup removes the voice channel, associated role and stored record, with restart reconciliation and retries for failed deletions.
