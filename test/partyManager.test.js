@@ -182,3 +182,12 @@ test('named create defaults public, supports private and leaves the default curs
   await manager.handleVoiceStateUpdate({ channelId: null }, { channelId: '100', member: owner });
   assert.equal(fixture.created.at(-1).name, 'Alpha');
 });
+
+
+test('party display names preserve a literal prefix and truncate without splitting emoji', () => {
+  const manager = new PartyManager({ partyNamePrefix: 'Party - ' });
+  assert.equal(manager.displayName('Alpha'), 'Party - Alpha');
+  assert.equal(new PartyManager({}).displayName('Alpha'), 'Alpha');
+  manager.config.partyNamePrefix = 'x'.repeat(99);
+  assert.equal(manager.displayName('😀'), 'x'.repeat(99));
+});

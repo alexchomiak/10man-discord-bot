@@ -14,6 +14,12 @@ class PartyManager {
     this.closed = false;
     this.unavailableShards = new Set();
   }
+  displayName(name) {
+    const full = String(this.config.partyNamePrefix || '') + name;
+    let result = full.slice(0, 100);
+    if (/[\uD800-\uDBFF]$/.test(result)) result = result.slice(0, -1);
+    return result;
+  }
   serialize(operation) {
     const result = this.queue.then(operation);
     this.queue = result.catch(() => {});
@@ -139,7 +145,7 @@ class PartyManager {
     const siblings = [...(await guild.channels.fetch()).values()].filter(item => item && item.id !== channel.id && item.parentId === parent && [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(item.type)).sort((a, b) => a.rawPosition - b.rawPosition || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
     const lobbyIndex = siblings.findIndex(item => item.id === lobby.id);
     await channel.setPosition(lobbyIndex >= 0 ? lobbyIndex + 1 : 0);
-    await channel.setName(name);
+    await channel.setName(this.displayName(name));
     if (sourceChannelId && member.voice.channelId === sourceChannelId) {
       try { await member.voice.setChannel(channel); }
       catch (error) {
@@ -185,7 +191,7 @@ class PartyManager {
         if (!row) throw new PartyError('Join your party first.');
         const name = interaction.options.getString('name', true).trim();
         if (!name || name.length > 100) throw new PartyError('Use a name between 1 and 100 characters.');
-        await member.voice.channel.setName(name);
+        await member.voice.channel.setName(this.displayName(name));
         return 'Party name updated.';
       }
       const user = interaction.options.getUser('user', true);

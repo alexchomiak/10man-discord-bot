@@ -52,6 +52,7 @@ const config = {
   minPlayers: Number.parseInt(process.env.MIN_PLAYERS || '4', 10),
   partyLobbyChannelId: process.env.PARTY_LOBBY_CHANNEL_ID || null,
   partyCategoryId: process.env.PARTY_CATEGORY_ID || null,
+  partyNamePrefix: process.env.PARTY_NAME_PREFIX || '',
   partyNames: (process.env.PARTY_NAMES || '').split(',').map(name => name.trim()).filter(Boolean),
   partyCleanupIntervalMinutes: process.env.PARTY_CLEANUP_INTERVAL_MINUTES || '15',
   teamCategoryId: process.env.TEAM_CATEGORY_ID || null,
