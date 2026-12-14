@@ -20,6 +20,18 @@ class PartyManager {
     if (/[\uD800-\uDBFF]$/.test(result)) result = result.slice(0, -1);
     return result;
   }
+  occupiedNames(channels, parent, excludeId) {
+    return new Set([...channels.values()].filter(channel => channel && channel.id !== excludeId &&
+      (channel.parentId || null) === (parent || null) &&
+      [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(channel.type))
+      .map(channel => String(channel.name || '').toLowerCase()));
+  }
+  numberedName(name, number) {
+    const suffix = ` (${number})`;
+    let base = name.slice(0, 100 - suffix.length);
+    if (/[\uD800-\uDBFF]$/.test(base)) base = base.slice(0, -1);
+    return base + suffix;
+  }
   serialize(operation) {
     const result = this.queue.then(operation);
     this.queue = result.catch(() => {});
@@ -114,16 +126,35 @@ class PartyManager {
       }
       throw new PartyError('You already own a party. Join it before managing it.');
     }
-    if (!explicitName && !privateParty && (sourceChannelId !== lobby.id || member.voice.channelId !== sourceChannelId)) return null;
     const id = randomUUID();
     const marker = `party-${id}`;
     const configuredNames = (this.config.partyNames || []).map(name => String(name).replace(/[\p{Cc}]/gu, ' ').trim().slice(0, 100)).filter(Boolean);
     const names = configuredNames.length ? configuredNames : ['Alpha', 'Bravo', 'Charlie', 'Delta'];
-    const name = this.db.transaction(() => {
-      const cursor = this.db.prepare('SELECT cursor FROM voice_party_names WHERE guild_id = ?').get(guild.id)?.cursor || 0;
+    const occupied = this.occupiedNames(await guild.channels.fetch(), parent);
+    if (!explicitName && !privateParty && (sourceChannelId !== lobby.id || member.voice.channelId !== sourceChannelId)) return null;
+    const cursor = this.db.prepare('SELECT cursor FROM voice_party_names WHERE guild_id = ?').get(guild.id)?.cursor || 0;
+    let nextCursor = cursor;
+    let name = explicitName ? this.displayName(explicitName) : null;
+    if (explicitName && occupied.has(name.toLowerCase())) throw new PartyError('A voice channel with that name already exists in this category.');
+    if (!explicitName) {
+      for (let offset = 0; offset < names.length; offset++) {
+        const index = (cursor + offset) % names.length;
+        const candidate = this.displayName(names[index]);
+        if (occupied.has(candidate.toLowerCase())) continue;
+        name = candidate;
+        nextCursor = (index + 1) % names.length;
+        break;
+      }
+      if (!name) {
+        const base = this.displayName(names[cursor % names.length]);
+        let number = 2;
+        do { name = this.numberedName(base, number++); } while (occupied.has(name.toLowerCase()));
+        nextCursor = (cursor + 1) % names.length;
+      }
+    }
+    this.db.transaction(() => {
       this.db.prepare('INSERT INTO voice_parties (id,guild_id,owner_id,private,created_at) VALUES (?,?,?,?,?)').run(id, guild.id, member.id, privateParty ? 1 : 0, 0);
-      if (!explicitName) this.db.prepare('INSERT INTO voice_party_names (guild_id,cursor) VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET cursor = excluded.cursor').run(guild.id, (cursor + 1) % names.length);
-      return explicitName || names[cursor % names.length];
+      if (!explicitName) this.db.prepare('INSERT INTO voice_party_names (guild_id,cursor) VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET cursor = excluded.cursor').run(guild.id, nextCursor);
     })();
     let role;
     if (privateParty) {
@@ -145,7 +176,7 @@ class PartyManager {
     const siblings = [...(await guild.channels.fetch()).values()].filter(item => item && item.id !== channel.id && item.parentId === parent && [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(item.type)).sort((a, b) => a.rawPosition - b.rawPosition || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
     const lobbyIndex = siblings.findIndex(item => item.id === lobby.id);
     await channel.setPosition(lobbyIndex >= 0 ? lobbyIndex + 1 : 0);
-    await channel.setName(this.displayName(name));
+    await channel.setName(name);
     if (sourceChannelId && member.voice.channelId === sourceChannelId) {
       try { await member.voice.setChannel(channel); }
       catch (error) {
@@ -191,7 +222,12 @@ class PartyManager {
         if (!row) throw new PartyError('Join your party first.');
         const name = interaction.options.getString('name', true).trim();
         if (!name || name.length > 100) throw new PartyError('Use a name between 1 and 100 characters.');
-        await member.voice.channel.setName(this.displayName(name));
+        const channel = member.voice.channel;
+        if (!channel || channel.id !== row.channel_id) throw new PartyError('Join your party first.');
+        const finalName = this.displayName(name);
+        const occupied = this.occupiedNames(await interaction.guild.channels.fetch(), channel.parentId, channel.id);
+        if (occupied.has(finalName.toLowerCase())) throw new PartyError('A voice channel with that name already exists in this category.');
+        await channel.setName(finalName);
         return 'Party name updated.';
       }
       const user = interaction.options.getUser('user', true);

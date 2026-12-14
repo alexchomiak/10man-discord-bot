@@ -54,7 +54,7 @@ test('party default names rotate and newly created private parties retain joinin
       assert.equal(position, 1);
       assert.deepEqual(created.permissionOverwrites[0].deny, [P.ViewChannel, P.Connect]);
     }
-    assert.deepEqual(names, ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Alpha']);
+    assert.deepEqual(names, ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Alpha (2)']);
     await manager.cleanup();
     assert.equal(manager.db.prepare('SELECT count(*) AS n FROM voice_parties').get().n, 5, 'new private parties retain a full joining grace interval');
   } finally { await manager.close(); }
@@ -172,9 +172,9 @@ test('named create defaults public, supports private and leaves the default curs
   for (const [id, privacy] of [['public-owner', null], ['private-owner', 'true']]) {
     const owner = fixture.member(id);
     const message = await manager.handleCommand({ guild: fixture.guild, user: { id },
-      options: { getSubcommand: () => 'create', getString: key => key === 'name' ? 'Movie Night' : privacy } });
+      options: { getSubcommand: () => 'create', getString: key => key === 'name' ? `Movie Night ${id}` : privacy } });
     assert.match(message, /Party created/);
-    assert.equal(fixture.created.at(-1).name, 'Movie Night');
+    assert.equal(fixture.created.at(-1).name, `Movie Night ${id}`);
     assert.equal(owner.grants.length, privacy ? 1 : 0);
   }
   assert.equal(manager.db.prepare('SELECT count(*) AS n FROM voice_party_names').get().n, 0);
@@ -190,4 +190,27 @@ test('party display names preserve a literal prefix and truncate without splitti
   assert.equal(new PartyManager({}).displayName('Alpha'), 'Alpha');
   manager.config.partyNamePrefix = 'x'.repeat(99);
   assert.equal(manager.displayName('😀'), 'x'.repeat(99));
+});
+
+
+test('creation skips occupied default names and rejects explicit and renamed duplicates', async t => {
+  const fixture = partyFixture();
+  const manager = new PartyManager({ sqlitePath: ':memory:', partyLobbyChannelId: '100', partyNames: ['Alpha', 'Bravo'] });
+  await manager.start(fixture.client);
+  t.after(() => manager.close());
+  const first = fixture.member('first', '100');
+  await manager.handleVoiceStateUpdate({ channelId: null }, { channelId: '100', member: first });
+  assert.equal(fixture.created[0].name, 'Alpha');
+  const second = fixture.member('second', '100');
+  await manager.handleVoiceStateUpdate({ channelId: null }, { channelId: '100', member: second });
+  assert.equal(fixture.created[1].name, 'Bravo');
+  const third = fixture.member('third', '100');
+  await manager.handleVoiceStateUpdate({ channelId: null }, { channelId: '100', member: third });
+  assert.equal(fixture.created[2].name, 'Alpha (2)');
+  const caller = fixture.member('caller');
+  await assert.rejects(manager.handleCommand({ guild: fixture.guild, user: caller,
+    options: { getSubcommand: () => 'create', getString: key => key === 'name' ? 'ALPHA' : null } }), /already exists/);
+  await assert.rejects(manager.handleCommand({ guild: fixture.guild, user: first,
+    options: { getSubcommand: () => 'set-name', getString: () => 'bravo' } }), /already exists/);
+  assert.equal(fixture.created[0].name, 'Alpha');
 });
