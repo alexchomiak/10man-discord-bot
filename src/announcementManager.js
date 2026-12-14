@@ -226,7 +226,9 @@ class AnnouncementManager {
       return;
     }
 
-    const oldChannelId = oldState.channelId || null;
+    if (this.config.partyLobbyChannelId && newState.channelId === this.config.partyLobbyChannelId) return;
+
+    const oldChannelId = oldState.channelId === this.config.partyLobbyChannelId ? null : oldState.channelId || null;
     const newChannelId = newState.channelId || null;
 
     if (oldChannelId && !newChannelId) {
@@ -243,7 +245,7 @@ class AnnouncementManager {
     const guildId = newState.guild.id;
     const member = newState.member;
     const voiceChannel = newState.channel;
-    if (!voiceChannel || voiceChannel.type !== ChannelType.GuildVoice) {
+    if (!voiceChannel || voiceChannel.id === this.config.partyLobbyChannelId || voiceChannel.type !== ChannelType.GuildVoice) {
       return;
     }
 

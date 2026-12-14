@@ -1,0 +1,20 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { AnnouncementManager } = require('../src/announcementManager');
+test('party lobby does not announce or change cooldown while real party entry does', async () => {
+  const manager = new AnnouncementManager({ partyLobbyChannelId: 'lobby' });
+  const joins = [], leaves = [];
+  manager.handleVoiceJoin = async state => joins.push(state.channelId);
+  manager.updateLastLeft = (...args) => leaves.push(args);
+  const state = channelId => ({ channelId, guild: { id: 'guild' }, member: { id: 'person', user: { bot: false } } });
+  await manager.handleVoiceStateUpdate(state(null), state('lobby'));
+  await manager.handleVoiceStateUpdate(state('real'), state('lobby'));
+  await manager.handleVoiceStateUpdate(state('lobby'), state(null));
+  assert.deepEqual(joins, []);
+  assert.deepEqual(leaves, []);
+  await manager.handleVoiceStateUpdate(state('lobby'), state('party'));
+  assert.deepEqual(joins, ['party']);
+  await manager.handleVoiceStateUpdate(state('party'), state(null));
+  assert.equal(leaves.length, 1);
+});
