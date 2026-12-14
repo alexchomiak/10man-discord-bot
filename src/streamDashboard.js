@@ -89,11 +89,14 @@ function scopedStatus(status, thumbnailFor = null) {
   return value;
 }
 
-function createStreamDashboard({ broker, client, getClient = () => client, password, token, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
+function createStreamDashboard({ broker, client, getClient = () => client, password, token, createMcp, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
   scheduleFilePath = null, scheduleConfig = {}, staticDir = path.resolve(__dirname, '../web/dist'), log = console.log, searchYoutube = defaultSearchYoutube, fetchThumbnail = (url, signal) => fetchPresenceArtwork(url, signal, { preserveAspect: true }) } = {}) {
   const adminPassword = password || token;
   if (!adminPassword) return null;
   const schedules = new StreamSchedules({ broker, filePath: scheduleFilePath, log });
+  let mcp;
+  try { mcp = createMcp?.(schedules); }
+  catch { log('[bot-mcp] Disabled because MCP configuration is invalid.'); }
   const publicWorkerFor = publicId => {
     if (!(randomCodes ? ACCESS_CODE : WORKER_ID).test(publicId || '')) return null;
     const worker = randomCodes ? broker.getWorkerByAccessCode?.(publicId) : broker.getWorker?.(publicId);
@@ -249,6 +252,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
     return { ok: true, message: `Nickname changed to ${name} in ${guild.name}.`, scope: 'guild' };
   }
   async function handle(req, res) {
+    if (mcp && await mcp.handle(req, res)) return;
     const url = new URL(req.url || '/', 'http://localhost');
     if (url.pathname.startsWith('/api/')) {
       const thumbnailMatch = /^\/api\/public\/([A-Za-z0-9_-]{1,32})\/thumbnail\/([a-f0-9]{32})\.jpg$/.exec(url.pathname);
