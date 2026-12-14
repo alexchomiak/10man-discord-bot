@@ -81,6 +81,10 @@ class StreamBroker {
   }
 
   _connection(socket, request) {
+    socket.on('error', error => {
+      this.log(`[stream-broker] worker socket error: ${error.code || 'websocket-error'}`);
+      socket.terminate();
+    });
     const auth = String(request.headers.authorization || '');
     const supplied = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     if (!secretMatches(this.secret, supplied)) {
@@ -94,6 +98,10 @@ class StreamBroker {
     socket.on('message', raw => {
       let message;
       try { message = JSON.parse(raw.toString()); } catch { socket.close(1003, 'invalid JSON'); return; }
+      if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        socket.close(1003, 'invalid message');
+        return;
+      }
       if (message.type === 'register') {
         const id = String(message.workerId || '');
         if (!WORKER_ID.test(id)) { socket.close(1008, 'invalid worker id'); return; }
@@ -252,7 +260,15 @@ class StreamBroker {
       }, this.requestTimeoutMs);
       timer.unref?.();
       this.pending.set(requestId, { workerId, operation, resolve, reject, timer });
-      worker.socket.send(JSON.stringify({ type: 'command', requestId, operation, payload }));
+      const failed = error => {
+        if (!error || !this.pending.has(requestId)) return;
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        reject(new Error(`Streambot '${workerId}' command delivery failed.`));
+      };
+      try {
+        worker.socket.send(JSON.stringify({ type: 'command', requestId, operation, payload }), failed);
+      } catch (error) { failed(error); }
     });
   }
 

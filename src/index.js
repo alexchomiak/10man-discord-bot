@@ -247,7 +247,7 @@ const playerManager = new PlayerManager(config);
 const draftManager = new DraftManager(audioManager, playerManager);
 const announcementManager = new AnnouncementManager(config, audioManager, draftManager);
 
-const client = new Client({
+const createClient = () => new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildVoiceStates,
@@ -255,6 +255,7 @@ const client = new Client({
   ],
   partials: [Partials.GuildMember]
 });
+let client = createClient();
 const notificationManager = new NotificationManager(client, config);
 const streamBroker = new StreamBroker({
   host: config.streamBrokerHost,
@@ -267,7 +268,7 @@ if (!streamBroker.enabled) {
   console.warn('[stream-broker] disabled: STREAM_BROKER_SECRET is not set');
 }
 const streamDashboard = streamBroker.enabled && config.streamDashboardPassword
-  ? createStreamDashboard({ broker: streamBroker, client, password: config.streamDashboardPassword,
+  ? createStreamDashboard({ broker: streamBroker, getClient: () => client, password: config.streamDashboardPassword,
     scheduleFilePath: require('node:path').join(require('node:path').dirname(config.sqlitePath), 'stream-schedules.json'),
     scheduleConfig: { shareTvApiKey: process.env.SHARETV_API_KEY, shareTvBase: process.env.SHARETV_BASE },
     randomCodes: config.streamDashboardRandomCodes,
@@ -522,6 +523,7 @@ const audioStatusCommand = new SlashCommandBuilder()
   .setContexts(InteractionContextType.Guild)
   .setDMPermission(false);
 
+function registerClientListeners(client) {
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
 
@@ -548,8 +550,12 @@ client.once(Events.ClientReady, async (readyClient) => {
     console.error('Failed to register slash commands:', error);
   }
 
-  playerManager.start(readyClient);
-  await notificationManager.start();
+  try {
+    playerManager.start(readyClient);
+    await notificationManager.start();
+  } catch (error) {
+    console.error('Failed to initialize ready services:', error);
+  }
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -860,12 +866,24 @@ client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
   }
 });
 
-client.login(token);
+}
+
+const stopGatewayLogin = require('./discordGatewayHealth').loginDiscordWithRetry({
+  initialClient: client, createClient, token,
+  configure(current) {
+    client = current;
+    notificationManager.client = current;
+    registerClientListeners(current);
+  },
+  onStalled: () => process.exit(1)
+});
 
 async function shutdown() {
+  await stopGatewayLogin().catch(error => {
+    console.error('[discord-gateway] shutdown failed:', error?.code || error?.name || 'Error');
+  });
   await streamDashboard?.close().catch(() => {});
   await streamBroker.close().catch(() => {});
-  client.destroy();
 }
 process.once('SIGINT', () => void shutdown());
 process.once('SIGTERM', () => void shutdown());

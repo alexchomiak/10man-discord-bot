@@ -84,7 +84,7 @@ test('dashboard authenticates reads and commands, routes moves/reorders, and fal
       queue: [{ id: 'q1', title: 'Next' }], current: { id: 'now', title: 'Playing' } } };
   const broker = { defaultWorkerId: 'one', listWorkers: () => online ? [activeWorker] : [],
   getWorkerByAccessCode: code => online && code === 'abcdef' ? activeWorker : null,
-  getWorker: id => online && id === 'one' ? activeWorker : null, request: async (operation, payload, workerId) => {
+  getWorker: id => online && id === 'one' ? { ...activeWorker } : null, request: async (operation, payload, workerId) => {
     calls.push({ operation, payload, workerId });
     if (operation === 'list-channels') return { ok: true, availableChannels: activeWorker.availableChannels, cached: false };
     if (operation === 'set-global-name') return { ok: false, message: 'CAPTCHA_SOLVER_NOT_IMPLEMENTED' };
@@ -132,6 +132,23 @@ test('dashboard authenticates reads and commands, routes moves/reorders, and fal
   const discovered = await (await request('/api/workers/one/channels?refresh=true')).json();
   assert.deepEqual(discovered.availableChannels, activeWorker.availableChannels);
   assert.deepEqual(calls.pop(), { operation: 'list-channels', payload: { refresh: true }, workerId: 'one' });
+  const workingRequest = broker.request;
+  broker.request = async () => { throw new Error('worker disconnected'); };
+  const stale = await (await request('/api/workers/one/channels?refresh=true')).json();
+  assert.equal(stale.stale, true);
+  assert.equal(stale.cached, true);
+  assert.deepEqual(stale.availableChannels, activeWorker.availableChannels);
+  assert.match(stale.warning, /previously discovered/);
+  broker.request = async () => { activeWorker.connectedAt++; throw new Error('reconnected'); };
+  assert.equal((await request('/api/workers/one/channels?refresh=true')).status, 502);
+  broker.request = async () => { activeWorker.connectedAt++; return { ok: true, availableChannels: [] }; };
+  assert.equal((await request('/api/workers/one/channels?refresh=true')).status, 502);
+  broker.request = async () => { throw new Error('timeout'); };
+  const savedChannels = activeWorker.availableChannels;
+  activeWorker.availableChannels = [];
+  assert.equal((await request('/api/workers/one/channels?refresh=true')).status, 502);
+  activeWorker.availableChannels = savedChannels;
+  broker.request = workingRequest;
   assert.equal((await request('/api/workers/one/channels', null, 'wrong')).status, 401);
   assert.deepEqual((await (await request('/api/workers/two/channels')).json()).availableChannels, []);
   assert.equal((await request('/api/workers/unknown/channels')).status, 404);

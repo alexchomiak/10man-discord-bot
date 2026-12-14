@@ -89,7 +89,7 @@ function scopedStatus(status, thumbnailFor = null) {
   return value;
 }
 
-function createStreamDashboard({ broker, client, password, token, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
+function createStreamDashboard({ broker, client, getClient = () => client, password, token, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
   scheduleFilePath = null, scheduleConfig = {}, staticDir = path.resolve(__dirname, '../web/dist'), log = console.log, searchYoutube = defaultSearchYoutube, fetchThumbnail = (url, signal) => fetchPresenceArtwork(url, signal, { preserveAspect: true }) } = {}) {
   const adminPassword = password || token;
   if (!adminPassword) return null;
@@ -217,10 +217,10 @@ function createStreamDashboard({ broker, client, password, token, randomCodes = 
   function profile(userId, guildId, reported = null) {
     // The worker reports its own identity at login. Local Discord caches can
     // provide a server nickname, but state polling never waits on REST.
-    const user = client.users.cache.get(userId) || null;
+    const user = getClient().users.cache.get(userId) || null;
     let nickname = null;
     if (guildId) {
-      const guild = client.guilds.cache.get(guildId);
+      const guild = getClient().guilds.cache.get(guildId);
       const member = guild?.members.cache.get(userId) || null;
       nickname = member?.nickname || null;
     }
@@ -241,7 +241,7 @@ function createStreamDashboard({ broker, client, password, token, randomCodes = 
       }
       globalError = result.message;
     } catch (error) { globalError = error.message; }
-    const guild = guildId && (client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId).catch(() => null));
+    const guild = guildId && (getClient().guilds.cache.get(guildId) || await getClient().guilds.fetch(guildId).catch(() => null));
     if (!guild) throw new Error(`Global name failed (${globalError || 'unknown'}). Choose a server for nickname fallback.`);
     const member = await guild.members.fetch(worker.userId);
     if (member.manageable === false) throw new Error(`Global name failed (${globalError || 'unknown'}). CS bot cannot manage this member's nickname.`);
@@ -396,17 +396,31 @@ function createStreamDashboard({ broker, client, password, token, randomCodes = 
         if (!worker && ![broker.defaultWorkerId, ...configuredWorkerIds].includes(workerId) && !broker.knownWorkerIds?.has(workerId)) return json(res, 404, { error: 'Unknown worker.' });
         let cached = true;
         if (worker && url.searchParams.get('refresh') === 'true') {
-          const result = await broker.request('list-channels', { refresh: true }, workerId);
-          if (!result?.ok) return json(res, 502, { error: result?.message || 'Channel discovery failed.' });
-          worker = { ...worker, availableChannels: result.availableChannels || [], channelsTruncated: result.channelsTruncated === true || result.availableChannels?.length > 5000 };
-          cached = result.cached === true;
+          try {
+            const result = await broker.request('list-channels', { refresh: true }, workerId);
+            if (!result?.ok) throw new Error('Channel discovery failed.');
+            const current = broker.getWorker(workerId);
+            if (!current || current.connectedAt !== worker.connectedAt) return json(res, 502, { error: 'Worker connection changed. Try again shortly.' });
+            worker = { ...current, availableChannels: result.availableChannels || [], channelsTruncated: result.channelsTruncated === true || result.availableChannels?.length > 5000 };
+            cached = result.cached === true;
+            if (result.warning) return json(res, 200, { online: true, availableChannels: availableFor(worker),
+              channelsTruncated: worker.channelsTruncated === true, cached, stale: true, warning: result.warning });
+          } catch {
+            const current = broker.getWorker(workerId);
+            if (!current || current.connectedAt !== worker.connectedAt || !availableFor(current).length) {
+              return json(res, 502, { error: 'Channel discovery unavailable. Try again shortly.' });
+            }
+            return json(res, 200, { online: true, availableChannels: availableFor(current),
+              channelsTruncated: current.channelsTruncated === true, cached: true, stale: true,
+              warning: 'Channel refresh failed. Showing previously discovered channels.' });
+          }
         }
         return json(res, 200, { online: !!worker, availableChannels: availableFor(worker),
           channelsTruncated: worker?.channelsTruncated === true, cached });
       }
       const channelMatch = /^\/api\/guilds\/(\d{17,20})\/channels$/.exec(url.pathname);
       if (!scopedWorker && req.method === 'GET' && channelMatch) {
-        const guild = client.guilds.cache.get(channelMatch[1]) || await client.guilds.fetch(channelMatch[1]).catch(() => null);
+        const guild = getClient().guilds.cache.get(channelMatch[1]) || await getClient().guilds.fetch(channelMatch[1]).catch(() => null);
         if (!guild) return json(res, 404, { error: 'Server unavailable to the CS bot; use manual IDs.' });
         const channels = await guild.channels.fetch();
         const local = [...channels.values()]

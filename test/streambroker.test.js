@@ -275,3 +275,27 @@ test('preview controls accept atomic snapshot mode and reject conflicting or mal
   const aware = await control.execute('set-content-preview', { enabled: true });
   assert.equal(aware.contentSnapshotPreview, false); assert.equal(aware.contentAwareImagePreview, true);
 });
+
+test('broker socket errors and malformed JSON values cannot escape into the website process', () => {
+  const { EventEmitter } = require('node:events');
+  const broker = new StreamBroker({ secret: 'test-secret', log: () => {} });
+  const socket = new EventEmitter();
+  const closes = [];
+  socket.close = (code, reason) => { closes.push([code, reason]); socket.emit('close'); };
+  socket.terminate = () => socket.emit('close');
+  broker._connection(socket, { headers: { authorization: 'Bearer test-secret' } });
+  assert.doesNotThrow(() => socket.emit('message', Buffer.from('null')));
+  assert.equal(closes[0][0], 1003);
+  assert.doesNotThrow(() => socket.emit('error', Object.assign(new Error('connection reset'), { code: 'ECONNRESET' })));
+});
+
+test('broker rejects failed command sends immediately and clears pending requests', async () => {
+  const broker = new StreamBroker({ secret: 'test-secret', log: () => {} });
+  broker.workers.set('one', { socket: { readyState: WebSocket.OPEN,
+    send: (_payload, callback) => callback(new Error('connection reset')) } });
+  await assert.rejects(broker.request('list-channels', {}, 'one'), /command delivery failed/);
+  assert.equal(broker.pending.size, 0);
+  broker.workers.get('one').socket.send = () => { throw new Error('closed'); };
+  await assert.rejects(broker.request('list-channels', {}, 'one'), /command delivery failed/);
+  assert.equal(broker.pending.size, 0);
+});

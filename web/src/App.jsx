@@ -900,6 +900,7 @@ function AdminApp() {
   const loadWorkerChannels = async workerId => {
     try {
       const result = await api(answer, `/api/workers/${encodeURIComponent(workerId)}/channels?refresh=true`);
+      if (result.warning) toast.error(result.warning);
       setState(previous => previous && ({ ...previous, workers: previous.workers.map(worker => worker.id === workerId ? { ...worker, availableChannels: result.availableChannels || [] } : worker) }));
       return result;
     } catch (failure) { toast.error(failure.message); return null; }

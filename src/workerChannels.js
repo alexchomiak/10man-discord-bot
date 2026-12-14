@@ -97,10 +97,17 @@ function sanitizeAvailableChannels(value) {
         memberCount: Number.isSafeInteger(channel.memberCount) && channel.memberCount >= members.length ? Math.min(channel.memberCount, 1000000) : members.length } : {}) }];
   });
 }
+const TEMPORARY_DISCOVERY_FAILURE = Symbol('temporary-discovery-failure');
+function temporaryDiscoveryError(error) {
+  const code = String(error?.cause?.code || error?.code || '');
+  const status = Number(error?.status);
+  return /^(EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|UND_ERR_|AbortError)/.test(code)
+    || error?.name === 'AbortError' || status === 429 || status >= 500;
+}
 async function bounded(operation) {
   let timer, expired = false;
-  try { return await Promise.race([operation(() => expired), new Promise(resolve => { timer = setTimeout(() => { expired = true; resolve(null); }, 4000); timer.unref?.(); })]); }
-  catch { return null; }
+  try { return await Promise.race([operation(() => expired), new Promise(resolve => { timer = setTimeout(() => { expired = true; resolve(TEMPORARY_DISCOVERY_FAILURE); }, 4000); timer.unref?.(); })]); }
+  catch (error) { return temporaryDiscoveryError(error) ? TEMPORARY_DISCOVERY_FAILURE : null; }
   finally { clearTimeout(timer); }
 }
 
@@ -126,7 +133,7 @@ class WorkerChannelDiscovery {
       return this.list({ guildIds, refresh: false });
     }
     this.pending = this._discover(ids).then(result => { this.cache = { key, at: this.now(), result }; return result; });
-    try { await this.pending; return { ...this.cached(), cached: false }; }
+    try { const result = await this.pending; return { ...this.cached(), cached: result.cached }; }
     finally { this.pending = null; }
   }
   cached() {
@@ -135,7 +142,7 @@ class WorkerChannelDiscovery {
       availableChannels: sanitizeAvailableChannels(cachedOccupants(this.cache.result.availableChannels, this.client)) };
   }
   async _discover(ids) {
-    const channels = [], unavailableGuildIds = [];
+    const channels = [], unavailableGuildIds = [], temporaryGuildIds = [];
     let cursor = 0;
     const discover = async () => {
       while (cursor < ids.length) {
@@ -151,14 +158,22 @@ class WorkerChannelDiscovery {
             guildId, guildName: guild.name, id: channel.id, name: channel.name, type: channel.type
           }));
         });
-        if (found) channels.push(...found);
+        if (found === TEMPORARY_DISCOVERY_FAILURE) temporaryGuildIds.push(guildId);
+        else if (found) channels.push(...found);
         else unavailableGuildIds.push(guildId);
       }
     };
     await Promise.all(Array.from({ length: Math.min(3, ids.length) }, discover));
+    if (temporaryGuildIds.length) {
+      const temporary = new Set(temporaryGuildIds);
+      const previous = this.cache?.result.availableChannels || [];
+      channels.push(...previous.filter(channel => temporary.has(channel.guildId)));
+    }
     channels.sort((a, b) => a.guildName.localeCompare(b.guildName) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     return { ok: true, availableChannels: sanitizeAvailableChannels(channels),
-      channelsTruncated: channels.length > MAX_CHANNELS, unavailableGuildIds, cached: false };
+      channelsTruncated: channels.length > MAX_CHANNELS, unavailableGuildIds,
+      cached: temporaryGuildIds.length > 0,
+      ...(temporaryGuildIds.length ? { warning: 'Some servers could not be refreshed. Previously discovered channels are shown where available.' } : {}) };
   }
 }
 module.exports = { parseDashboardServerIds, canJoinChannel, sanitizeAvailableChannels, WorkerChannelDiscovery,

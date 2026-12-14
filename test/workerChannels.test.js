@@ -149,3 +149,20 @@ test('voice state updates publish one coalesced cached update and clean up on cl
   c.emit('voiceStateUpdate'); worker.close(); t.mock.timers.tick(1000);
   assert.equal(sent.length, 1); assert.equal(c.listenerCount('voiceStateUpdate'), 0);
 });
+
+test('temporary DNS failure preserves channel cache while denied servers are removed and recovery refreshes', async () => {
+  const first = guild(A, [channel(A, 'First')]);
+  const second = guild(B, [channel(B, 'Second')]);
+  const discovery = new WorkerChannelDiscovery(client([first, second]));
+  await discovery.list();
+  first.channels.fetch = async () => { throw Object.assign(new Error('DNS failure'), { code: 'EAI_AGAIN' }); };
+  second.channels.fetch = async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); };
+  const failed = await discovery.list({ refresh: true });
+  assert.equal(failed.cached, true);
+  assert.match(failed.warning, /could not be refreshed/);
+  assert.deepEqual(failed.availableChannels.map(ch => ch.id), [A]);
+  first.channels.fetch = async () => new Map([[C, channel(C, 'Recovered')]]);
+  const recovered = await discovery.list({ refresh: true });
+  assert.equal(recovered.cached, false);
+  assert.deepEqual(recovered.availableChannels.map(ch => ch.id), [C]);
+});
