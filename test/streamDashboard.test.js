@@ -518,3 +518,65 @@ test('public poster response rejects a programme change while its image is in fl
   release(Buffer.from('jpeg'));
   assert.equal((await pending).status, 404);
 });
+
+test('MCP routes are reserved before static assets for disabled, invalid and OAuth-enabled states', async t => {
+  const { configureBotMcp } = require('../src/botMcpConfig');
+  const resource = 'https://bot.example/mcp';
+  const messages = [];
+  const broker = { listWorkers: () => [], getWorker: () => null };
+  const env = { MCP_ENABLED: 'true', MCP_RESOURCE_URL: resource, MCP_DISCORD_GUILD_ID: guildId,
+    MCP_DISCORD_USER_ID: userId, MCP_OAUTH_ISSUER: 'https://auth.example',
+    MCP_OAUTH_INTROSPECTION_URL: 'https://auth.example/introspect', MCP_OAUTH_CLIENT_ID: 'client',
+    MCP_OAUTH_CLIENT_SECRET: 'never-log-this-secret', MCP_OAUTH_SUBJECT: 'operator' };
+  async function start(createMcp) {
+    const dashboard = createStreamDashboard({ broker, password: 'password', createMcp,
+      host: '127.0.0.1', port: 0, staticDir: '/nonexistent/mcp-assets', log: message => messages.push(message) });
+    dashboard.listen();
+    await once(dashboard.server, 'listening');
+    t.after(() => dashboard.close());
+    return 'http://127.0.0.1:' + dashboard.server.address().port;
+  }
+  for (const [createMcp, status] of [
+    [undefined, 404],
+    [() => configureBotMcp({ env: { MCP_ENABLED: 'true\\' } }), 503],
+    [() => configureBotMcp({ env: { MCP_ENABLED: 'true', MCP_OAUTH_CLIENT_SECRET: env.MCP_OAUTH_CLIENT_SECRET } }), 503]
+  ]) {
+    const base = await start(createMcp);
+    for (const route of ['/mcp', '/.well-known/oauth-protected-resource/mcp']) {
+      const response = await fetch(base + route);
+      assert.equal(response.status, status);
+      assert.match(response.headers.get('content-type'), /application\/json/);
+    }
+  }
+  assert(messages.some(message => message.includes('missing_settings=MCP_RESOURCE_URL')));
+  assert(!messages.join('\n').includes(env.MCP_OAUTH_CLIENT_SECRET));
+  const base = await start(schedules => configureBotMcp({ env, broker, schedules,
+    getClient: () => ({}), partyManager: { config: {} }, fetchImpl: async (_url, options) => {
+      assert.equal(Buffer.from(options.headers.Authorization.slice(6), 'base64').toString(), 'client:never-log-this-secret');
+      assert.equal(new URLSearchParams(options.body).get('token_type_hint'), 'access_token');
+      const token = new URLSearchParams(options.body).get('token');
+      return { ok: true, json: async () => ({ active: token === 'valid', exp: Date.now() / 1000 + 60,
+        aud: resource, sub: 'operator', scope: 'bot:control' }) };
+    } }));
+  const metadata = await fetch(base + '/.well-known/oauth-protected-resource/mcp');
+  assert.equal(metadata.status, 200);
+  assert.deepEqual(await metadata.json(), { resource, authorization_servers: ['https://auth.example'],
+    bearer_methods_supported: ['header'], scopes_supported: ['bot:control'] });
+  const denied = await fetch(base + '/mcp');
+  assert.equal(denied.status, 401);
+  assert.match(denied.headers.get('www-authenticate'), /resource_metadata="https:\/\/bot.example\/\.well-known\/oauth-protected-resource\/mcp"/);
+  assert.equal(denied.headers.get('www-authenticate'),
+    'Bearer resource_metadata="https://bot.example/.well-known/oauth-protected-resource/mcp", scope="bot:control"');
+  assert(messages.includes('[bot-mcp] OAuth routes enabled'));
+  assert(messages.some(message => message.includes('invalid_settings=MCP_ENABLED')));
+  const call = token => fetch(base + '/mcp', { method: 'POST', headers: {
+    Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'
+  }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-11-25' } }) });
+  assert.equal((await call('wrong')).status, 401);
+  const result = await call('valid');
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).result.protocolVersion, '2025-11-25');
+  assert.equal((await fetch(base + '/api/state')).status, 401);
+  assert.equal((await fetch(base + '/')).status, 404);
+});

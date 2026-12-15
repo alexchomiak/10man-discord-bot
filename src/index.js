@@ -276,7 +276,7 @@ if (!streamBroker.enabled) {
 }
 const streamDashboard = streamBroker.enabled && config.streamDashboardPassword
   ? createStreamDashboard({ broker: streamBroker, getClient: () => client, password: config.streamDashboardPassword,
-    createMcp: schedules => require('./botMcpConfig').configureBotMcp({ getClient: () => client, partyManager, broker, schedules }),
+    createMcp: schedules => require('./botMcpConfig').configureBotMcp({ getClient: () => client, partyManager, broker: streamBroker, schedules }),
     scheduleFilePath: require('node:path').join(require('node:path').dirname(config.sqlitePath), 'stream-schedules.json'),
     scheduleConfig: { shareTvApiKey: process.env.SHARETV_API_KEY, shareTvBase: process.env.SHARETV_BASE },
     randomCodes: config.streamDashboardRandomCodes,

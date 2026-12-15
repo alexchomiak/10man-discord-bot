@@ -135,4 +135,4 @@ function createOAuthIntrospectionAuthenticator({ introspectionUrl, clientId, cli
     return { subject: data.sub };
   };
 }
-module.exports = { createBotMcp, createOAuthIntrospectionAuthenticator };
+module.exports = { createBotMcp, createOAuthIntrospectionAuthenticator, matchesSchema };

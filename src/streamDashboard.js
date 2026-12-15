@@ -94,9 +94,19 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   const adminPassword = password || token;
   if (!adminPassword) return null;
   const schedules = new StreamSchedules({ broker, filePath: scheduleFilePath, log });
-  let mcp;
-  try { mcp = createMcp?.(schedules); }
-  catch { log('[bot-mcp] Disabled because MCP configuration is invalid.'); }
+  let mcp, mcpConfigurationFailed = false;
+  try {
+    mcp = createMcp?.(schedules);
+    if (mcp) log('[bot-mcp] OAuth routes enabled');
+  }
+  catch (error) {
+    mcpConfigurationFailed = true;
+    const allowedSettings = new Set(['MCP_ENABLED', 'MCP_RESOURCE_URL', 'MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_USER_ID',
+      'MCP_OAUTH_ISSUER', 'MCP_OAUTH_INTROSPECTION_URL', 'MCP_OAUTH_CLIENT_ID',
+      'MCP_OAUTH_CLIENT_SECRET', 'MCP_OAUTH_SUBJECT', 'MCP_OAUTH_SCOPE']);
+    const names = value => Array.isArray(value) ? value.filter(key => allowedSettings.has(key)).join(',') : '';
+    log(`[bot-mcp] Configuration invalid; missing_settings=${names(error.missingSettings) || 'none'} invalid_settings=${names(error.invalidSettings) || 'none'}`);
+  }
   const publicWorkerFor = publicId => {
     if (!(randomCodes ? ACCESS_CODE : WORKER_ID).test(publicId || '')) return null;
     const worker = randomCodes ? broker.getWorkerByAccessCode?.(publicId) : broker.getWorker?.(publicId);
@@ -252,8 +262,12 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
     return { ok: true, message: `Nickname changed to ${name} in ${guild.name}.`, scope: 'guild' };
   }
   async function handle(req, res) {
-    if (mcp && await mcp.handle(req, res)) return;
     const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname === '/mcp' || url.pathname === '/.well-known/oauth-protected-resource/mcp') {
+      if (mcp && await mcp.handle(req, res)) return;
+      return json(res, mcpConfigurationFailed ? 503 : 404,
+        { error: mcpConfigurationFailed ? 'MCP configuration is invalid.' : 'MCP is disabled.' });
+    }
     if (url.pathname.startsWith('/api/')) {
       const thumbnailMatch = /^\/api\/public\/([A-Za-z0-9_-]{1,32})\/thumbnail\/([a-f0-9]{32})\.jpg$/.exec(url.pathname);
       if (thumbnailMatch) {

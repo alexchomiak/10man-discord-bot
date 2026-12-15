@@ -60,3 +60,32 @@ test('OAuth discovery, scoped authentication and validation gate MCP tool execut
   await call('tools/call', params, 'valid');
   assert.equal(executions, 1);
 });
+
+test('configured MCP publishes exactly discord-control and all ten subcommands', async () => {
+  const { Readable } = require('node:stream');
+  const resource = 'https://bot.example/mcp';
+  const mcp = configureBotMcp({
+    env: { MCP_ENABLED: 'true', MCP_DISCORD_GUILD_ID: '123456789012345678',
+      MCP_DISCORD_USER_ID: '234567890123456789', MCP_RESOURCE_URL: resource,
+      MCP_OAUTH_ISSUER: 'https://auth.example', MCP_OAUTH_INTROSPECTION_URL: 'https://auth.example/introspect',
+      MCP_OAUTH_CLIENT_ID: 'id', MCP_OAUTH_CLIENT_SECRET: 'secret', MCP_OAUTH_SUBJECT: 'operator' },
+    getClient: () => ({}), partyManager: { config: {} }, broker: {}, schedules: {},
+    fetchImpl: async () => ({ ok: true, json: async () => ({
+      active: true, exp: Date.now() / 1000 + 60, aud: resource, sub: 'operator', scope: 'bot:control'
+    }) })
+  });
+  const request = Readable.from([Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }))]);
+  Object.assign(request, { url: '/mcp', method: 'POST',
+    headers: { authorization: 'Bearer token', 'content-type': 'application/json' } });
+  let response;
+  const handled = await mcp.handle(request, {
+    writeHead(status) { assert.equal(status, 200); },
+    end(body) { response = JSON.parse(body); }
+  });
+  assert.equal(handled, true);
+  assert.deepEqual(response.result.tools.map(tool => tool.name), ['discord-control']);
+  assert.deepEqual(response.result.tools[0].inputSchema.properties.command.enum, [
+    'list', 'party-create', 'move', 'party-split', 'list-stream-workers', 'list-stream-schedules',
+    'schedule-stream', 'cancel-stream-schedule', 'sharetv-schedule-hint', 'sharetv-catalog'
+  ]);
+});
