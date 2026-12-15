@@ -436,3 +436,13 @@ test('scoped playback rejects moved targets before queue or mode side effects', 
   assert.equal((await manager.start({ guildId: 'g', channelId: 'c', streamUrl: 'https://example.com/video', expectedVoice })).ok, false);
   assert.equal(manager.voiceLink.pipeline.enqueue.length, 0);
 });
+
+test('scoped controls reject stale destinations and idle join rejects an existing link', async () => {
+  const manager = harness();
+  manager.voiceLink.streamer = { voiceConnection: {} };
+  const expected = { guildId: 'g', channelId: 'other' };
+  for (const method of ['pause', 'resume', 'skip']) assert.equal((await manager[method](expected)).ok, false);
+  assert.equal(await manager.stop(expected), false);
+  assert.equal((await manager.ensureChannel('g', 'c', { idle: true, guildId: 'g', channelId: 'c' })).ok, false);
+  assert.equal(manager.voiceLink.channelId, 'c');
+});

@@ -1690,8 +1690,9 @@ class StreamManager {
     finally { if (link.closing === closing) link.closing = null; }
   }
 
-  async stop() {
+  async stop(expectedVoice) {
     return this._serialize(async () => {
+      if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return false;
       if (this.voiceLink) return this._leaveVoiceLink(this.voiceLink);
       else if (this.session) await this.teardown(this.session);
       return true;
@@ -1777,12 +1778,15 @@ class StreamManager {
       playType: 'go-live', isLive, totalDurationSec, sourceUrl };
   }
 
-  async ensureChannel(guildId, channelId) {
+  async ensureChannel(guildId, channelId, expectedVoice) {
     if (!guildId || !channelId) return { ok: false, message: M.STREAM_NEED_CHANNEL };
     const result = await this._serialize(async () => {
+      if (expectedVoice && (expectedVoice.guildId !== guildId || expectedVoice.channelId !== channelId || !this._matchesExpectedVoice(expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
+
       const channel = this.client.channels.cache.get(channelId) || await this.client.channels.fetch(channelId);
       if (!channel) return { ok: false, message: M.STREAM_NO_CHANNEL };
       const videoModule = await this.preparePlayback(await this._video());
+      if (expectedVoice && (expectedVoice.guildId !== guildId || expectedVoice.channelId !== channelId || !this._matchesExpectedVoice(expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
       const r = await this._ensureVoiceLink(guildId, channelId, videoModule);
       if (!r.ok) return r;
       const link = r.voiceLink;
@@ -2195,9 +2199,10 @@ class StreamManager {
   }
 
   _matchesExpectedVoice(expected) {
+    if (expected.idle === true) return !this.voiceLink;
     return this.voiceLink && this.voiceLink.guildId === expected.guildId &&
-      this.voiceLink.channelId === expected.channelId && !!this.voiceLink.pipeline &&
-      !this.voiceLink.closing && !!this.voiceLink.streamer?.voiceConnection;
+      this.voiceLink.channelId === expected.channelId &&
+      !this.voiceLink.closing && !this.voiceLink.disconnectFailed && !!this.voiceLink.streamer?.voiceConnection;
   }
 
   async start(args = {}) {
@@ -2349,8 +2354,9 @@ class StreamManager {
   // placeholder so the channel never goes silent. No-op when there is nothing
   // active and nothing queued. Serialized so it can't interleave with an
   // in-flight pump iteration; the pump itself drives the transition.
-  async skip() {
+  async skip(expectedVoice) {
     return this._serialize(async () => {
+      if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed. Try again.' };
       const link = this.voiceLink;
       const p = link?.pipeline;
       const active = p?.activeWriter;
@@ -2657,8 +2663,9 @@ class StreamManager {
   // frame) while keeping the go-live session + muxer OPEN and the queue held.
   // Does NOT advance the queue, NOT start grace, NOT tear down. Bounded by
   // maxPauseSec (best-effort; resume still works and reports the held duration).
-  async pause() {
+  async pause(expectedVoice) {
     return this._serialize(async () => {
+      if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed. Try again.' };
       const { link, session } = this._activeRealSession();
       if (!link || !session || session.isFiller) return { ok: true, noOp: true, reason: 'filler' };
       if (link.paused) return { ok: true, noOp: true, reason: 'already-paused' };
@@ -2674,8 +2681,9 @@ class StreamManager {
 
   // $resume: re-open the paused session (VOD at the held position, LIVE at the
   // head) and restart the pump. No-op when not paused. Never tears down.
-  async resume() {
+  async resume(expectedVoice) {
     return this._serialize(async () => {
+      if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed. Try again.' };
       const link = this.voiceLink;
       if (!link) return { ok: true, noOp: true, reason: 'no-link' };
       if (!link.paused) return { ok: true, noOp: true, reason: 'not-paused' };

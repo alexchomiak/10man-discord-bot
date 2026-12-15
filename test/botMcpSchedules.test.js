@@ -64,3 +64,31 @@ test('queue and music mode pin the active permitted worker destination and requi
   await assert.rejects(invoke('queue', { ...args, source: 'x' }), /Rebuild/);
   assert.equal(calls.length, 5);
 });
+
+test('join allows idle destination only and playback controls are scoped and explicit', async () => {
+  const channelId = '234567890123456789';
+  let current = { capabilities: ['scoped-stream-control', 'scoped-playback'], status: null,
+    availableChannels: [{ guildId, id: channelId }] };
+  const calls = [];
+  const tools = createScheduleTools({ allowedGuildIds: [guildId], broker: {
+    getWorker: () => current, request: async (...args) => { calls.push(args); return { ok: true, detail: { noOp: true } }; }
+  }, schedules: {} });
+  const call = (name, args) => tools.find(tool => tool.name === name).handler(args);
+  const args = { workerId: 'one', guildId, channelId };
+  await call('join', args);
+  assert.deepEqual(calls[0][1].expectedVoice, { idle: true, guildId, channelId });
+  await call('play', { ...args, source: 'https://youtube.com/watch?v=x' });
+  assert.deepEqual(calls.at(-1)[1].expectedVoice, { idle: true, guildId, channelId });
+  await assert.rejects(call('queue', { ...args, source: 'https://youtube.com/watch?v=x' }), /already be active/);
+  current.capabilities = ['scoped-playback'];
+  await assert.rejects(call('play', { ...args, source: 'https://youtube.com/watch?v=x' }), /Rebuild/);
+  current.capabilities = ['scoped-stream-control', 'scoped-playback'];
+  current.status = { alive: true, inChannel: true, guildId, channelId };
+  for (const operation of ['pause', 'resume', 'skip', 'stop']) {
+    assert.equal((await call(operation, args)).noOp, true);
+    assert.deepEqual(calls.at(-1)[1].expectedVoice, { guildId, channelId });
+  }
+  current.status.channelId = 'other';
+  await assert.rejects(call('join', args), /already be active/);
+  assert.equal(calls.length, 6);
+});

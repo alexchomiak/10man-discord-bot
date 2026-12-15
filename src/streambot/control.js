@@ -146,26 +146,26 @@ class StreamControl {
       }
       case 'join': {
         if (!guildId || !channelId) return this._result(false, M.STREAM_NEED_CHANNEL);
-        const r = await this.streamManager.ensureChannel(guildId, channelId);
+        const r = await this.streamManager.ensureChannel(guildId, channelId, payload.expectedVoice);
         return this._result(r?.ok === true, r?.ok ? (r.fillerStarted ? M.JOINED_FILLER(channelId) : M.JOINED(channelId)) : (r?.message || M.STREAM_JOIN_FAILED), {
           detail: this._detail(r, ['reused', 'fillerStarted'])
         });
       }
       case 'stop': {
-        const left = await this.streamManager.stop();
+        const left = await this.streamManager.stop(payload.expectedVoice);
         return this._result(left !== false, left === false ? M.STREAM_LEAVE_FAILED : M.STREAM_STOPPED);
       }
       case 'skip': {
-        const r = await this.streamManager.skip();
+        const r = await this.streamManager.skip(payload.expectedVoice);
         const message = !r?.ok ? M.STREAM_START_FAILED : r.noOp ? M.SKIP_NONE : r.fellBackToFiller ? M.SKIP_FILLER : M.SKIP_NEXT(r.skippedTo);
         return this._result(r?.ok === true, message, { detail: this._detail(r, ['noOp', 'skippedTo', 'fellBackToFiller', 'queued']) });
       }
       case 'pause': {
-        const r = await this.streamManager.pause();
+        const r = await this.streamManager.pause(payload.expectedVoice);
         return this._result(r?.ok === true, !r?.ok ? M.STREAM_START_FAILED : r.noOp ? M.PAUSE_NEED_CONTENT : M.PAUSED, { detail: this._detail(r, ['noOp', 'positionSec']) });
       }
       case 'resume': {
-        const r = await this.streamManager.resume();
+        const r = await this.streamManager.resume(payload.expectedVoice);
         return this._result(r?.ok === true, !r?.ok ? M.STREAM_START_FAILED : r.noOp ? M.RESUME_NEED_CONTENT : M.RESUMED, { detail: this._detail(r, ['noOp', 'positionSec']) });
       }
       case 'catchup': {

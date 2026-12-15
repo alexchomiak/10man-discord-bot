@@ -24,25 +24,40 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
     if (!value) throw new Error('Worker is offline.');
     return value;
   };
-  async function activePlayback(args, operation, extra) {
+  async function activePlayback(args, operation, extra = {}, allowIdle = false) {
     guild(args.guildId);
     if (!ID.test(args.channelId || '')) throw new PartyError('Provide a valid voice channel ID.');
     if (!await permitted(args.guildId, args.channelId)) throw new PartyError('Voice destination is unavailable.');
     const current = worker(args.workerId);
-    if (!current.capabilities?.includes('scoped-playback')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
-    if (!current.status?.alive || !current.status.inChannel ||
-        current.status.guildId !== args.guildId || current.status.channelId !== args.channelId) {
+    if (!current.capabilities?.includes(['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
+    const joiningIdle = (operation === 'join' || allowIdle) && !current.status?.inChannel && current.status?.alive !== true;
+    if (joiningIdle && !current.capabilities?.includes('scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
+    if (!joiningIdle && (!current.status?.alive || !current.status.inChannel ||
+        current.status.guildId !== args.guildId || current.status.channelId !== args.channelId)) {
       throw new PartyError('The worker must already be active in the selected voice channel.');
     }
+    if ((operation === 'join' || joiningIdle) && !current.availableChannels?.some(channel => channel.guildId === args.guildId && channel.id === args.channelId)) throw new PartyError('Worker cannot access that voice destination.');
     const result = await broker.request(operation, {
       ...extra, guildId: args.guildId, channelId: args.channelId,
-      expectedVoice: { guildId: args.guildId, channelId: args.channelId }, requestedBy: 'mcp'
+      expectedVoice: joiningIdle ? { idle: true, guildId: args.guildId, channelId: args.channelId } : { guildId: args.guildId, channelId: args.channelId }, requestedBy: 'mcp'
     }, args.workerId);
-    return { ok: result?.ok === true,
-      ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : { enabled: result?.musicMode === true }),
+    return { ok: result?.ok === true, ...(result?.detail?.noOp === true ? { noOp: true } : {}),
+      ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : operation === 'toggle-music-mode' ? { enabled: result?.musicMode === true } : {}),
       ...(!result?.ok ? { error: 'Worker rejected the operation. Check its active voice destination and configuration.' } : {}) };
   }
   return [
+    ...['join', 'pause', 'resume', 'skip', 'stop'].map(operation => tool(operation,
+      operation === 'join' ? 'Join an eligible voice destination only when idle or already there.' :
+        operation === 'stop' ? 'Stop playback and leave the selected active voice channel.' :
+          operation + ' playback on the selected active worker.',
+      { workerId: text, guildId: text, channelId: text }, ['workerId', 'guildId', 'channelId'],
+      args => activePlayback(args, operation))),
+    tool('play', 'Join an idle worker and start a source, or add to its FIFO when already playing in the selected channel.',
+      { workerId: text, guildId: text, channelId: text, source: text }, ['workerId', 'guildId', 'channelId', 'source'],
+      args => {
+        if (typeof args.source !== 'string' || !args.source.trim() || args.source.length > 2048) throw new PartyError('Enter a media URL or ShareTV slug.');
+        return activePlayback(args, 'play', { source: args.source.trim() }, true);
+      }),
     tool('queue', 'Add one source or playlist to an already joined worker using the same resolver and FIFO behavior as the web app.', {
       workerId: text, guildId: text, channelId: text, source: text
     }, ['workerId', 'guildId', 'channelId', 'source'], async args => {
@@ -61,6 +76,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
         inVoice: value.status?.inChannel === true,
         musicMode: value.musicMode === true,
         supportsPlaybackControl: value.capabilities?.includes('scoped-playback') === true,
+        supportsStreamControl: value.capabilities?.includes('scoped-stream-control') === true,
         currentChannel: value.status?.inChannel && await permitted(value.status.guildId, value.status.channelId)
           ? { guildId: value.status.guildId, channelId: value.status.channelId } : null,
         channels: (await filterDestinations(value.availableChannels || [], channel => channel.id))
