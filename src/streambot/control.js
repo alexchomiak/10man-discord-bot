@@ -114,11 +114,11 @@ class StreamControl {
           deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true };
       }
       case 'reorder': {
-        const r = await this.streamManager.reorderQueue(payload.ids);
+        const r = await this.streamManager.reorderQueue(payload.ids, payload.expectedVoice);
         return this._result(r.ok === true, r.message || 'Queue reordered.');
       }
       case 'remove-queued': {
-        const r = await this.streamManager.removeQueued(payload.queueId);
+        const r = await this.streamManager.removeQueued(payload.queueId, payload.expectedVoice);
         return this._result(r.ok === true, r.ok ? `Removed ${r.title} from the queue.` : r.message);
       }
       case 'clear-queue': {
@@ -216,6 +216,38 @@ class StreamControl {
         if (expired()) return this._result(false, 'Scheduled preparation deadline expired; content was not interrupted.');
         const r = await this.streamManager.startScheduled({ guildId, channelId, entries, dispatchDeadline: deadline, nickname: payload.nickname || null, scheduleId: payload.scheduleId });
         return this._result(r?.ok === true, r?.ok ? 'Scheduled content started.' : r?.message || M.STREAM_START_FAILED);
+      }
+      case 'queue-list': {
+        if (!payload.expectedVoice || !this.streamManager._matchesExpectedVoice(payload.expectedVoice)) return this._result(false, 'Voice destination changed.');
+        return this._result(true, 'Queue read.');
+      }
+      case 'remove-queued-batch': {
+        if (!Array.isArray(payload.ids) || !payload.ids.length || payload.ids.length > 100 ||
+            payload.ids.some(id => typeof id !== 'string') || !payload.expectedVoice) return this._result(false, 'Invalid queue items.');
+        const result = await this.streamManager.removeQueuedBatch(payload.ids, payload.expectedVoice);
+        return this._result(result.ok, 'Queue removal processed.', { results: result.results });
+      }
+      case 'play-batch': {
+        if (!Array.isArray(payload.sources) || !payload.sources.length || payload.sources.length > 10 ||
+            payload.sources.some(source => typeof source !== 'string' || !source.trim() || source.length > 2048) ||
+            !payload.expectedVoice || !Number.isFinite(payload.deadline)) return this._result(false, 'Invalid batch.');
+        const results = [];
+        let expectedVoice = { ...payload.expectedVoice, deadline: payload.deadline };
+        let scopedOut = false;
+        for (let index = 0; index < payload.sources.length; index++) {
+          if (scopedOut || !this.streamManager._matchesExpectedVoice(expectedVoice)) {
+            scopedOut = true;
+            results.push({ index, ok: false, processed: false });
+            continue;
+          }
+          let result;
+          try { result = await this.execute('play', { ...payload, source: payload.sources[index], expectedVoice }); }
+          catch { result = { ok: false }; }
+          results.push({ index, ok: result.ok, queued: result.detail?.queued === true,
+            ...(!result.ok ? { error: 'Source could not be queued.' } : {}) });
+          if (result.ok) expectedVoice = { guildId, channelId, deadline: payload.deadline };
+        }
+        return this._result(results.length === payload.sources.length && results.every(result => result.ok), 'Batch processed.', { results });
       }
       case 'play': {
         if (!guildId || !channelId) return this._result(false, M.STREAM_NEED_CHANNEL);

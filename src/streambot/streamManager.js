@@ -2114,8 +2114,9 @@ class StreamManager {
     });
   }
 
-  async reorderQueue(ids) {
+  async reorderQueue(ids, expectedVoice) {
     return this._serialize(async () => {
+      if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed.' };
       const queue = this.voiceLink?.pipeline?.enqueue;
       if (!queue || !Array.isArray(ids)) return { ok: false, message: 'No queue to reorder.' };
       const groups = [];
@@ -2124,12 +2125,15 @@ class StreamManager {
         if (piece.isFiller) before.push(piece);
         else { groups.push({ piece, before }); before = []; }
       }
-      const byId = new Map(groups.map(group => [group.piece.queueId, group]));
-      if (ids.length !== groups.length || new Set(ids).size !== groups.length ||
+      const currentId = expectedVoice ? (this.voiceLink.paused ? this.voiceLink.pausedSession : this.session)?.queueId : null;
+      const protectedGroup = currentId ? groups.find(group => group.piece.queueId === currentId) : null;
+      const movable = protectedGroup ? groups.filter(group => group !== protectedGroup) : groups;
+      const byId = new Map(movable.map(group => [group.piece.queueId, group]));
+      if (ids.length !== movable.length || new Set(ids).size !== movable.length ||
           ids.some(id => !byId.has(id))) {
         return { ok: false, message: 'Queue changed; refresh and try again.' };
       }
-      queue.splice(0, queue.length, ...ids.flatMap(id => {
+      queue.splice(0, queue.length, ...(protectedGroup ? [...protectedGroup.before, protectedGroup.piece] : []), ...ids.flatMap(id => {
         const group = byId.get(id);
         return [...group.before, group.piece];
       }), ...before);
@@ -2138,18 +2142,32 @@ class StreamManager {
     });
   }
 
-  async removeQueued(queueId) {
+  async removeQueued(queueId, expectedVoice) {
+    const result = await this.removeQueuedBatch([queueId], expectedVoice);
+    return result.results[0];
+  }
+
+  async removeQueuedBatch(ids, expectedVoice) {
     return this._serialize(async () => {
       const queue = this.voiceLink?.pipeline?.enqueue;
-      if (!queue || typeof queueId !== 'string') return { ok: false, message: 'No queue item to remove.' };
-      const index = queue.findIndex(piece => !piece.isFiller && piece.queueId === queueId);
-      if (index < 0) return { ok: false, message: 'Queue changed; refresh and try again.' };
-      const title = queue[index].title || 'video';
-      let start = index;
-      while (start > 0 && queue[start - 1].isFiller && queue[start - 1].title === 'buffer') start--;
-      queue.splice(start, index - start + 1);
-      await this._refreshMusicQueue(this.voiceLink);
-      return { ok: true, title };
+      const scopedOut = expectedVoice && !this._matchesExpectedVoice(expectedVoice);
+      const currentId = (this.voiceLink?.paused ? this.voiceLink.pausedSession : this.session)?.queueId;
+      let changed = false;
+      const results = ids.map(queueId => {
+        if (scopedOut) return { id: queueId, ok: false, message: 'Voice destination changed.' };
+        if (!queue || typeof queueId !== 'string') return { id: queueId, ok: false, message: 'No queue item to remove.' };
+        if (expectedVoice && currentId === queueId) return { id: queueId, ok: false, message: 'The current item cannot be removed from the waiting queue.' };
+        const index = queue.findIndex(piece => !piece.isFiller && piece.queueId === queueId);
+        if (index < 0) return { id: queueId, ok: false, message: 'Queue changed; refresh and try again.' };
+        const title = queue[index].title || 'video';
+        let start = index;
+        while (start > 0 && queue[start - 1].isFiller && queue[start - 1].title === 'buffer') start--;
+        queue.splice(start, index - start + 1);
+        changed = true;
+        return { id: queueId, ok: true, title };
+      });
+      if (changed) await this._refreshMusicQueue(this.voiceLink);
+      return { ok: results.every(result => result.ok), results };
     });
   }
 
@@ -2199,6 +2217,7 @@ class StreamManager {
   }
 
   _matchesExpectedVoice(expected) {
+    if (expected.deadline && Date.now() >= expected.deadline) return false;
     if (expected.idle === true) return !this.voiceLink;
     return this.voiceLink && this.voiceLink.guildId === expected.guildId &&
       this.voiceLink.channelId === expected.channelId &&

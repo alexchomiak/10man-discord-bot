@@ -4,7 +4,7 @@ const { WebSocket } = require('ws');
 const { BROKER_MAX_PAYLOAD } = require('../workerChannels');
 const { PresenceArtwork } = require('./presenceArtwork');
 
-const CAPABILITIES = ['scoped-stream-control', 'scoped-playback', 'play', 'scheduled-play', 'join', 'move', 'stop', 'status', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'set-global-name', 'resolve-channel', 'list-channels', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality'];
+const CAPABILITIES = ['scoped-queue-management', 'scoped-stream-control', 'scoped-playback', 'play', 'scheduled-play', 'join', 'move', 'stop', 'status', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'set-global-name', 'resolve-channel', 'list-channels', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality'];
 
 function ownProfile(user, manager) {
   const guildId = manager?.voiceLink?.guildId;

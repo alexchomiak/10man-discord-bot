@@ -61,7 +61,7 @@ test('OAuth discovery, scoped authentication and validation gate MCP tool execut
   assert.equal(executions, 1);
 });
 
-test('configured MCP publishes exactly discord-control and all eighteen subcommands', async () => {
+test('configured MCP publishes exactly discord-control and all twenty-two subcommands', async () => {
   const { Readable } = require('node:stream');
   const resource = 'https://bot.example/mcp';
   const mcp = configureBotMcp({
@@ -85,7 +85,7 @@ test('configured MCP publishes exactly discord-control and all eighteen subcomma
   assert.equal(handled, true);
   assert.deepEqual(response.result.tools.map(tool => tool.name), ['discord-control']);
   assert.deepEqual(response.result.tools[0].inputSchema.properties.command.enum, [
-    'list', 'party-create', 'move', 'party-split', 'join', 'pause', 'resume', 'skip', 'stop', 'play', 'queue', 'set-music-mode', 'list-stream-workers', 'list-stream-schedules',
-    'schedule-stream', 'cancel-stream-schedule', 'sharetv-schedule-hint', 'sharetv-catalog'
+    'list', 'party-create', 'move', 'party-split', 'join', 'pause', 'resume', 'skip', 'stop', 'play', 'queue', 'queue-list', 'queue-reorder', 'queue-remove', 'set-music-mode', 'list-stream-workers', 'list-stream-schedules',
+    'schedule-stream', 'cancel-stream-schedule', 'sharetv-create-link', 'sharetv-schedule-hint', 'sharetv-catalog'
   ]);
 });

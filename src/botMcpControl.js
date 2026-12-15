@@ -28,7 +28,7 @@ function createControlTool(operations) {
   }).join('; ');
   return {
     name: 'discord-control',
-    description: `Control Discord parties, voice and streaming. Supply command and arguments. Required fields are unbracketed. ${usage}. guildId defaults to the configured server where optional. private and enabled are booleans; names, sources and userIds are arrays of strings. Times use ISO timestamps with timezone. schedule-stream sources are ShareTV links. queue source accepts the same URLs/playlists as the web player, including YouTube, Twitch, ShareTV and Jellyfin. Read commands are list, list-stream-workers, list-stream-schedules, sharetv-schedule-hint and sharetv-catalog.`,
+    description: `Control Discord parties, voice and streaming. Supply command and arguments. Required fields are unbracketed. ${usage}. guildId defaults to the configured server where optional. private and enabled are booleans; names, sources and userIds are arrays of strings. Times use ISO timestamps with timezone. schedule-stream sources are ShareTV links. queue source accepts the same URLs/playlists as the web player, including YouTube, Twitch, ShareTV and Jellyfin. sharetv-catalog returns programmeId/channelId and times for selection, without creating links. sharetv-create-link requires programmeId or channelId plus startsAt/endsAt Unix-second strings. Read commands are list, list-stream-workers, list-stream-schedules, sharetv-schedule-hint and sharetv-catalog.`,
     inputSchema: {
       type: 'object',
       properties: {

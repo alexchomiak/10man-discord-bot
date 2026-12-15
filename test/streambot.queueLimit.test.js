@@ -446,3 +446,43 @@ test('scoped controls reject stale destinations and idle join rejects an existin
   assert.equal((await manager.ensureChannel('g', 'c', { idle: true, guildId: 'g', channelId: 'c' })).ok, false);
   assert.equal(manager.voiceLink.channelId, 'c');
 });
+
+test('batch removals refresh once, preserve current and report missing items', async () => {
+  const manager = harness([{ queueId: 'active' }, { isFiller: true, title: 'buffer' },
+    { queueId: 'a' }, { isFiller: true, title: 'buffer' }, { queueId: 'b' }]);
+  manager.voiceLink.streamer = { voiceConnection: {} };
+  manager.session = { queueId: 'active' };
+  let refreshes = 0;
+  manager._refreshMusicQueue = async () => { refreshes++; };
+  const result = await manager.removeQueuedBatch(['a', 'missing', 'active', 'b'], { guildId: 'g', channelId: 'c' });
+  assert.deepEqual(result.results.map(item => item.ok), [true, false, false, true]);
+  assert.deepEqual(manager.voiceLink.pipeline.enqueue, [{ queueId: 'active' }]);
+  assert.equal(refreshes, 1);
+  manager.voiceLink.channelId = 'moved';
+  assert.equal((await manager.removeQueuedBatch(['active'], { guildId: 'g', channelId: 'c' })).ok, false);
+  assert.equal(refreshes, 1);
+});
+
+test('play batch reports all inputs after expiry or changed scope without resolving them', async () => {
+  for (const reason of ['expired', 'moved', 'partial']) {
+    const manager = harness();
+    manager.voiceLink.streamer = { voiceConnection: {} };
+    let calls = 0;
+    const control = new StreamControl({ streamManager: manager, config: {}, client: manager.client });
+    const execute = control.execute.bind(control);
+    control.execute = async (op, payload) => {
+      if (op !== 'play') return execute(op, payload);
+      calls++;
+      if (reason === 'moved') manager.voiceLink.channelId = 'other';
+      return { ok: reason !== 'partial' || calls !== 1 };
+    };
+    const result = await control.execute('play-batch', { guildId: 'g', channelId: 'c',
+      sources: ['a', 'b', 'c'], expectedVoice: { guildId: 'g', channelId: 'c' },
+      deadline: Date.now() + (reason === 'expired' ? -1 : 10000) });
+    assert.equal(result.results.length, 3);
+    assert.equal(calls, reason === 'expired' ? 0 : reason === 'moved' ? 1 : 3);
+    if (reason !== 'partial') assert.equal(result.results[2].processed, false);
+    else assert.deepEqual(result.results.map(item => item.ok), [false, true, true]);
+    assert.ok(result.status);
+  }
+});

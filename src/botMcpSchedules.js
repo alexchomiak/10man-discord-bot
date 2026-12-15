@@ -29,7 +29,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
     if (!ID.test(args.channelId || '')) throw new PartyError('Provide a valid voice channel ID.');
     if (!await permitted(args.guildId, args.channelId)) throw new PartyError('Voice destination is unavailable.');
     const current = worker(args.workerId);
-    if (!current.capabilities?.includes(['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
+    if (!current.capabilities?.includes(['play-batch', 'queue-list', 'reorder', 'remove-queued-batch'].includes(operation) ? 'scoped-queue-management' : ['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
     const joiningIdle = (operation === 'join' || allowIdle) && !current.status?.inChannel && current.status?.alive !== true;
     if (joiningIdle && !current.capabilities?.includes('scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
     if (!joiningIdle && (!current.status?.alive || !current.status.inChannel ||
@@ -38,9 +38,21 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
     }
     if ((operation === 'join' || joiningIdle) && !current.availableChannels?.some(channel => channel.guildId === args.guildId && channel.id === args.channelId)) throw new PartyError('Worker cannot access that voice destination.');
     const result = await broker.request(operation, {
-      ...extra, guildId: args.guildId, channelId: args.channelId,
+      ...extra, ...(operation === 'play-batch' ? { deadline: Date.now() + Math.max(1000, (broker.requestTimeoutMs || 60000) - 2000) } : {}), guildId: args.guildId, channelId: args.channelId,
       expectedVoice: joiningIdle ? { idle: true, guildId: args.guildId, channelId: args.channelId } : { guildId: args.guildId, channelId: args.channelId }, requestedBy: 'mcp'
     }, args.workerId);
+    if (operation === 'queue-list' && result?.ok) {
+      if (result.status?.guildId !== args.guildId || result.status?.channelId !== args.channelId) throw new PartyError('Voice destination changed.');
+      const items = (result.status.queue || []).filter(item => !item.isFiller);
+      const offset = Number(args.offset || 0), limit = Number(args.limit || 50);
+      return { total: items.length, offset, items: items.slice(offset, offset + limit).map(item => ({
+        id: item.id || item.queueId, title: /^https?:/i.test(item.title || '') ? 'Media item' : String(item.title || 'Media item').slice(0, 300),
+        durationSec: item.durationSec ?? null
+      })) };
+    }
+    if (operation === 'reorder' && result?.ok !== true && result?.message === 'Queue changed; refresh and try again.') return { ok: false, error: 'Queue changed; refresh queue-list and try again.' };
+    if (operation === 'remove-queued-batch') return { ok: result?.ok === true, results: (result?.results || []).map(item => ({ id: item.id, ok: item.ok === true })) };
+    if (operation === 'play-batch') return { ok: result?.ok === true, results: (result?.results || result?.detail?.results || []).map(item => ({ index: item.index, ok: item.ok === true, ...(item.processed === false ? { processed: false } : {}) })) };
     return { ok: result?.ok === true, ...(result?.detail?.noOp === true ? { noOp: true } : {}),
       ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : operation === 'toggle-music-mode' ? { enabled: result?.musicMode === true } : {}),
       ...(!result?.ok ? { error: 'Worker rejected the operation. Check its active voice destination and configuration.' } : {}) };
@@ -52,18 +64,31 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
           operation + ' playback on the selected active worker.',
       { workerId: text, guildId: text, channelId: text }, ['workerId', 'guildId', 'channelId'],
       args => activePlayback(args, operation))),
-    tool('play', 'Join an idle worker and start a source, or add to its FIFO when already playing in the selected channel.',
-      { workerId: text, guildId: text, channelId: text, source: text }, ['workerId', 'guildId', 'channelId', 'source'],
-      args => {
+    ...['play', 'queue'].map(command => tool(command,
+      command === 'play' ? 'Play exactly one of source or sources (ordered array, max 10), joining an idle worker if needed.' : 'Queue exactly one of source or sources (ordered array, max 10) on an already joined worker.',
+      { workerId: text, guildId: text, channelId: text, source: text,
+        sources: { type: 'array', items: text, minItems: 1, maxItems: 10 } },
+      ['workerId', 'guildId', 'channelId'], async args => {
+        if ((args.source !== undefined) === (args.sources !== undefined)) throw new PartyError('Provide source or sources, exclusively.');
+        if (args.sources !== undefined) {
+          if (!Array.isArray(args.sources) || !args.sources.length || args.sources.length > 10 || args.sources.some(value => typeof value !== 'string' || !value.trim() || value.length > 2048)) throw new PartyError('Provide 1–10 media sources.');
+          return activePlayback(args, 'play-batch', { sources: args.sources.map(value => value.trim()) }, command === 'play');
+        }
         if (typeof args.source !== 'string' || !args.source.trim() || args.source.length > 2048) throw new PartyError('Enter a media URL or ShareTV slug.');
-        return activePlayback(args, 'play', { source: args.source.trim() }, true);
-      }),
-    tool('queue', 'Add one source or playlist to an already joined worker using the same resolver and FIFO behavior as the web app.', {
-      workerId: text, guildId: text, channelId: text, source: text
-    }, ['workerId', 'guildId', 'channelId', 'source'], async args => {
-      if (typeof args.source !== 'string' || !args.source.trim() || args.source.length > 2048) throw new PartyError('Enter a media URL or ShareTV slug.');
-      return activePlayback(args, 'play', { source: args.source.trim() });
-    }),
+        return activePlayback(args, 'play', { source: args.source.trim() }, command === 'play');
+      })),
+    tool('queue-list', 'Read-only: list waiting queue IDs and titles. offset and limit are decimal strings, default 0 and 50; maximum limit 100.',
+      { workerId: text, guildId: text, channelId: text, offset: { type: 'string', pattern: '^\\d{1,4}$' }, limit: { type: 'string', pattern: '^\\d{1,3}$' } },
+      ['workerId', 'guildId', 'channelId'], args => {
+        if (Number(args.limit || 50) < 1 || Number(args.limit || 50) > 100) throw new PartyError('Limit must be 1–100.');
+        return activePlayback(args, 'queue-list');
+      }, true),
+    tool('queue-reorder', 'Reorder the waiting queue using the complete exact ID list from queue-list.',
+      { workerId: text, guildId: text, channelId: text, ids: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 }, maxItems: 1000, uniqueItems: true } },
+      ['workerId', 'guildId', 'channelId', 'ids'], args => activePlayback(args, 'reorder', { ids: args.ids })),
+    tool('queue-remove', 'Remove selected waiting queue items using ids returned by queue-list (max 100).',
+      { workerId: text, guildId: text, channelId: text, ids: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 64 }, minItems: 1, maxItems: 100, uniqueItems: true } },
+      ['workerId', 'guildId', 'channelId', 'ids'], args => activePlayback(args, 'remove-queued-batch', { ids: args.ids })),
     tool('set-music-mode', 'Set music mode explicitly on an already joined worker. Switching modes can briefly buffer current playback.', {
       workerId: text, guildId: text, channelId: text, enabled: { type: 'boolean' }
     }, ['workerId', 'guildId', 'channelId', 'enabled'], async args => {
@@ -77,6 +102,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
         musicMode: value.musicMode === true,
         supportsPlaybackControl: value.capabilities?.includes('scoped-playback') === true,
         supportsStreamControl: value.capabilities?.includes('scoped-stream-control') === true,
+        supportsQueueManagement: value.capabilities?.includes('scoped-queue-management') === true,
         currentChannel: value.status?.inChannel && await permitted(value.status.guildId, value.status.channelId)
           ? { guildId: value.status.guildId, channelId: value.status.channelId } : null,
         channels: (await filterDestinations(value.availableChannels || [], channel => channel.id))
@@ -115,6 +141,43 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
       if (!await permitted(job.guildId, job.channelId)) throw new Error('Voice destination is unavailable.');
       return { schedule: await schedules.cancel(args.workerId, args.scheduleId) };
     }),
+    tool('sharetv-create-link', 'Create a ShareTV share from programmeId, or channelId with startsAt/endsAt Unix seconds. Requires a ShareTV key with share creation permission.', {
+      programmeId: text, channelId: text, startsAt: text, endsAt: text,
+      title: { type: 'string', maxLength: 300 }
+    }, [], async args => {
+      if (!shareTvBase || !shareTvApiKey) throw new PartyError('ShareTV integration is not configured.');
+      const base = new URL(shareTvBase);
+      if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) throw new PartyError('ShareTV link creation requires a clean HTTPS base URL.');
+      const positiveInteger = value => typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+      let selection;
+      if (args.programmeId !== undefined) {
+        if (!positiveInteger(args.programmeId) || ['channelId', 'startsAt', 'endsAt'].some(key => args[key] !== undefined)) throw new PartyError('Provide programmeId alone, or a channel and time range.');
+        selection = { programIds: [Number(args.programmeId)], mode: 'programs' };
+      } else {
+        if (![args.channelId, args.startsAt, args.endsAt].every(positiveInteger) || Number(args.endsAt) <= Number(args.startsAt) || Number(args.endsAt) > 8640000000000) throw new PartyError('Provide channelId and increasing startsAt/endsAt Unix seconds.');
+        selection = { channelId: Number(args.channelId), startsAt: Number(args.startsAt), endsAt: Number(args.endsAt), mode: 'range' };
+      }
+      const response = await fetchImpl(new URL('/api/integrations/discord/shares', base), {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Key': shareTvApiKey },
+        body: JSON.stringify({ ...selection, ...(args.title ? { title: args.title } : {}) }),
+        redirect: 'error', signal: AbortSignal.timeout(5000)
+      });
+      if (!response.ok) throw new PartyError(response.status === 401 || response.status === 403
+        ? 'ShareTV rejected the key. Enable share creation permission on this integration key.'
+        : 'ShareTV could not create the link. Check the selected programme or channel.');
+      const chunks = []; let size = 0;
+      if (!response.body) throw new PartyError('ShareTV returned an empty response.');
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > 65536) throw new PartyError('ShareTV response exceeded its size limit.');
+        chunks.push(chunk);
+      }
+      const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const url = new URL(data.url, base);
+      if (typeof data.slug !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(data.slug) ||
+          url.origin !== base.origin || url.pathname !== '/s/' + data.slug || url.username || url.password || url.search || url.hash) throw new PartyError('ShareTV returned an invalid share URL.');
+      return { slug: data.slug, source: url.href };
+    }),
     tool('sharetv-schedule-hint', 'Get the scheduled start time for an existing ShareTV share URL.', { source: text }, ['source'],
       async args => getShareTvScheduleHint(args.source, { shareTvBase }), true),
     tool('sharetv-catalog', 'Search a configured ShareTV integration catalog for upcoming programmes and share URLs. Requires the catalog API adapter.', {
@@ -142,11 +205,29 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
       if (!Array.isArray(data.results)) throw new Error('Invalid ShareTV catalog response.');
       return { results: data.results.slice(0, 40).flatMap(item => {
         try {
-          const source = new URL(item.source, base);
-          if (source.origin !== base.origin || source.username || source.password || !/^\/s\/[A-Za-z0-9_-]+\/?$/.test(source.pathname) || source.search || source.hash) return [];
-          return [{ title: String(item.title || '').slice(0, 300), source: source.href,
-            startAt: typeof item.startAt === 'string' ? item.startAt : null,
-            endAt: typeof item.endAt === 'string' ? item.endAt : null }];
+          const positiveId = value => (typeof value === 'string' && /^[1-9]\d*$/.test(value) || Number.isSafeInteger(value) && value > 0) && Number.isSafeInteger(Number(value)) ? String(value) : null;
+          const iso = value => {
+            if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+            const [year, month, day] = value.slice(0, 10).split('-').map(Number);
+            if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
+            const ms = Date.parse(value);
+            return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+          };
+          const programmeId = positiveId(item.programmeId);
+          const channelId = positiveId(item.channelId);
+          const startAt = iso(item.startAt), endAt = iso(item.endAt);
+          const validRange = startAt && endAt && Date.parse(endAt) > Date.parse(startAt);
+          let source;
+          if (typeof item.source === 'string' && item.source) {
+            let url;
+            try { url = new URL(item.source, base); } catch { /* Valid programme selections can still be used. */ }
+            if (url && url.origin === base.origin && !url.username && !url.password && /^\/s\/[A-Za-z0-9_-]+\/?$/.test(url.pathname) && !url.search && !url.hash) source = url.href;
+          }
+          if (!source && !programmeId && !(channelId && validRange)) return [];
+          return [{ title: String(item.title || '').slice(0, 300),
+            ...(source ? { source } : {}), ...(programmeId ? { programmeId } : {}),
+            ...(channelId ? { channelId } : {}), startAt, endAt,
+            ...(validRange ? { startsAt: String(Math.floor(Date.parse(startAt) / 1000)), endsAt: String(Math.floor(Date.parse(endAt) / 1000)) } : {}) }];
         } catch { return []; }
       }) };
     }, true)
