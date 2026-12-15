@@ -555,7 +555,7 @@ test('operator channels use worker discovery, cache fetched operator, and omit o
   manager.client.guilds = { cache: new Map([[guildId, guild]]) };
   const control = new StreamControl({ streamManager: manager, client: manager.client });
   const result = await control.execute('operator-channels', { userId, targetUserId: friendId });
-  assert.deepEqual(result, { ok: true, availableChannels: [{ guildId, guildName: 'Other server', id: openId, name: 'Open', type: 2 }],
+  assert.deepEqual(result, { ok: true, cached: false, availableChannels: [{ guildId, guildName: 'Other server', id: openId, name: 'Open', type: 2 }],
     targetVoice: { guildId, channelId: openId } });
   assert.equal(fetched, 1);
   assert.equal(guild.members.cache.get(userId), operator);
@@ -563,7 +563,7 @@ test('operator channels use worker discovery, cache fetched operator, and omit o
   assert.equal(fetched, 1);
   assert.equal(discoveries, 1);
   const discoveryKey = control.channelDiscovery.cache.key;
-  assert.deepEqual(await control.execute('operator-channels', { userId, guildIds: [] }), { ok: true, availableChannels: [] });
+  assert.deepEqual(await control.execute('operator-channels', { userId, guildIds: [] }), { ok: true, cached: true, availableChannels: [] });
   assert.equal(control.channelDiscovery.cache.key, discoveryKey);
   assert.equal(control.channelDiscovery.cached().availableChannels.length, 2);
   manager.voiceLink = null;
@@ -596,5 +596,5 @@ test('operator channels use worker discovery, cache fetched operator, and omit o
   assert.equal((await control.execute('operator-channels', { userId: 'bad' })).ok, false);
   assert.equal((await control.execute('operator-channels', { userId, guildIds: ['bad'] })).ok, false);
   control.config.dashboardServerIds = ['623456789012345678'];
-  assert.deepEqual(await control.execute('operator-channels', { userId, guildIds: [guildId] }), { ok: true, availableChannels: [] });
+  assert.deepEqual(await control.execute('operator-channels', { userId, guildIds: [guildId] }), { ok: true, cached: false, availableChannels: [] });
 });

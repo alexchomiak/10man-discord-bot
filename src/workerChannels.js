@@ -118,8 +118,12 @@ class WorkerChannelDiscovery {
     this.now = now;
     this.cache = null;
     this.pending = null;
+    this.revision = 0;
   }
-  async list({ guildIds, refresh = false } = {}) {
+  invalidate() {
+    this.revision++;
+  }
+  async list({ guildIds, refresh = false, retry = true } = {}) {
     if (guildIds !== undefined && (!Array.isArray(guildIds) || guildIds.length > 1000 || guildIds.some(id => typeof id !== 'string' || !DISCORD_ID.test(id)))) {
       return { ok: false, message: 'Invalid server ID list.' };
     }
@@ -127,17 +131,23 @@ class WorkerChannelDiscovery {
     const ids = [...new Set(guildIds || (allowlist.size ? [...allowlist] : [...(this.client?.guilds?.cache?.keys?.() || [])]))]
       .filter(id => !allowlist.size || allowlist.has(id)).sort();
     const key = ids.join(',');
-    if (!refresh && this.cache?.key === key && this.now() - this.cache.at < CHANNEL_CACHE_MS) return this.cached();
+    if (!refresh && this.cache?.revision === this.revision && this.cache?.key === key && this.now() - this.cache.at < CHANNEL_CACHE_MS) return this.cached();
     if (this.pending) {
       await this.pending;
       return this.list({ guildIds, refresh: false });
     }
-    this.pending = this._discover(ids).then(result => { this.cache = { key, at: this.now(), result }; return result; });
-    try { const result = await this.pending; return { ...this.cached(), cached: result.cached }; }
+    const revision = this.revision;
+    this.pending = this._discover(ids).then(result => { this.cache = { key, at: this.now(), result, revision }; return result; });
+    let result;
+    try { result = await this.pending; }
     finally { this.pending = null; }
+    // A gateway event during REST discovery must not restore an obsolete cache.
+    if (revision !== this.revision && retry) return this.list({ guildIds, retry: false });
+    if (revision !== this.revision) return { ok: false, message: 'Voice channels changed during discovery. Try again shortly.' };
+    return { ...this.cached(), cached: result.cached };
   }
   cached() {
-    if (!this.cache) return null;
+    if (!this.cache || this.cache.revision !== this.revision) return null;
     return { ...this.cache.result, cached: true,
       availableChannels: sanitizeAvailableChannels(cachedOccupants(this.cache.result.availableChannels, this.client)) };
   }

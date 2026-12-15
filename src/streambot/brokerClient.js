@@ -20,6 +20,15 @@ function ownProfile(user, manager) {
   };
 }
 
+function sameOverwrites(before, after) {
+  const left = before?.permissionOverwrites?.cache, right = after?.permissionOverwrites?.cache;
+  if (!left || !right) return left === right;
+  return left.size === right.size && [...left].every(([id, value]) => {
+    const other = right.get(id);
+    return other && value.type === other.type && value.allow?.bitfield === other.allow?.bitfield && value.deny?.bitfield === other.deny?.bitfield;
+  });
+}
+
 class StreamBrokerClient {
   constructor({ url, secret, workerId, control, streamManager, log = console.log } = {}) {
     this.url = url;
@@ -40,17 +49,38 @@ class StreamBrokerClient {
       onScopeChange: () => this._publishStatus() });
     if (streamManager) streamManager.presenceArtwork = this.artwork;
     this.occupantTimer = null;
+    this.channelsDirty = false;
     this.onVoiceStateUpdate = () => {
       if (this.closed || !this.socket || this.occupantTimer) return;
       this.occupantTimer = setTimeout(() => {
         this.occupantTimer = null;
+        if (this.channelsDirty) {
+          this.channelsDirty = false;
+          void this._publishAvailableChannels(this.socket, false);
+          return;
+        }
         const result = this.control?.channelDiscovery?.cached();
         if (result && this.socket?.readyState === WebSocket.OPEN) this._send({ type: 'available-channels',
           channels: result.availableChannels, channelsTruncated: result.channelsTruncated === true });
       }, 1000);
       this.occupantTimer.unref?.();
     };
+    this.onChannelChange = (before, after) => {
+      const channel = after || before;
+      const guildId = channel?.guildId || channel?.guild?.id;
+      const allowed = this.control?.config?.dashboardServerIds || [];
+      if (allowed.length && !allowed.includes(guildId)) return;
+      if (![before?.type, after?.type].some(type => [2, 4, 13, 'GUILD_VOICE', 'GUILD_CATEGORY', 'GUILD_STAGE_VOICE'].includes(type))) return;
+      if (after && before.name === after.name && before.type === after.type && before.parentId === after.parentId &&
+          sameOverwrites(before, after)) return;
+      this.control?.channelDiscovery?.invalidate();
+      this.channelsDirty = true;
+      this.onVoiceStateUpdate();
+    };
     this.streamManager?.client?.on?.('voiceStateUpdate', this.onVoiceStateUpdate);
+    for (const event of ['channelCreate', 'channelDelete', 'channelUpdate']) {
+      this.streamManager?.client?.on?.(event, this.onChannelChange);
+    }
   }
 
   get enabled() { return !!(this.url && this.secret); }
@@ -103,9 +133,9 @@ class StreamBrokerClient {
     });
   }
 
-  async _publishAvailableChannels(socket) {
+  async _publishAvailableChannels(socket, refresh = true) {
     try {
-      const result = await this.control.execute('list-channels', { refresh: true });
+      const result = await this.control.execute('list-channels', { refresh });
       if (this.socket === socket && socket.readyState === WebSocket.OPEN && result?.ok) {
         this._send({ type: 'available-channels', channels: result.availableChannels || [],
           channelsTruncated: result.channelsTruncated === true });
@@ -180,6 +210,9 @@ class StreamBrokerClient {
     clearTimeout(this.occupantTimer);
     this.occupantTimer = null;
     this.streamManager?.client?.off?.('voiceStateUpdate', this.onVoiceStateUpdate);
+    for (const event of ['channelCreate', 'channelDelete', 'channelUpdate']) {
+      this.streamManager?.client?.off?.(event, this.onChannelChange);
+    }
     clearTimeout(this.reconnectTimer);
     clearInterval(this.statusTimer);
     this.socket?.terminate();

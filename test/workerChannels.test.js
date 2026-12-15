@@ -166,3 +166,80 @@ test('temporary DNS failure preserves channel cache while denied servers are rem
   assert.equal(recovered.cached, false);
   assert.deepEqual(recovered.availableChannels.map(ch => ch.id), [C]);
 });
+
+test('channel invalidation refreshes new parties and permission changes without TTL expiry', async () => {
+  const channels = [channel(B, 'Lobby')];
+  let fetches = 0;
+  const discovery = new WorkerChannelDiscovery(client([guild(A, channels, () => fetches++)]));
+  await discovery.list();
+  channels.push(channel(C, 'New party'));
+  discovery.invalidate();
+  assert.equal(discovery.cached(), null);
+  assert.deepEqual((await discovery.list()).availableChannels.map(ch => ch.id), [B, C]);
+  channels[1] = channel(C, 'Private', ['CONNECT']);
+  discovery.invalidate();
+  assert.deepEqual((await discovery.list()).availableChannels.map(ch => ch.id), [B]);
+  assert.equal(fetches, 3);
+});
+
+test('invalidation during discovery reruns REST and does not restore stale cache', async () => {
+  let release, fetches = 0;
+  const g = guild(A, []);
+  g.channels.fetch = async () => {
+    fetches++;
+    if (fetches === 1) await new Promise(resolve => { release = resolve; });
+    return new Map([[B, channel(B, fetches === 1 ? 'Old' : 'New party')]]);
+  };
+  const discovery = new WorkerChannelDiscovery(client([g]));
+  const pending = discovery.list();
+  discovery.invalidate();
+  release();
+  assert.equal((await pending).availableChannels[0].name, 'New party');
+  assert.equal(fetches, 2);
+  await discovery.list();
+  assert.equal(fetches, 2);
+});
+
+test('channel gateway events invalidate and coalesce discovery publication, with listener cleanup', async t => {
+  const { EventEmitter } = require('node:events');
+  const { StreamBrokerClient } = require('../src/streambot/brokerClient');
+  const { WebSocket } = require('ws');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const c = new EventEmitter(), sent = [];
+  let invalidations = 0, fetches = 0;
+  const worker = new StreamBrokerClient({ streamManager: { client: c }, control: {
+    config: { dashboardServerIds: [A] },
+    channelDiscovery: { invalidate: () => invalidations++ },
+    execute: async (op, payload) => { assert.equal(payload.refresh, false); fetches++; return { ok: true, availableChannels: [] }; }
+  } });
+  worker.socket = { readyState: WebSocket.OPEN, send: value => sent.push(JSON.parse(value)), terminate() {} };
+  const ch = { guildId: A, type: 2, name: 'Party', parentId: null, permissionOverwrites: { cache: new Map() } };
+  c.emit('channelCreate', { ...ch, type: 0 });
+  c.emit('channelCreate', { ...ch, guildId: B });
+  c.emit('channelUpdate', ch, { ...ch, position: 5 });
+  assert.equal(invalidations, 0);
+  c.emit('channelCreate', ch);
+  c.emit('channelUpdate', ch, { ...ch, name: 'Renamed' });
+  c.emit('channelDelete', ch);
+  assert.equal(invalidations, 3);
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.equal(fetches, 1);
+  assert.equal(sent.length, 1);
+  worker.close();
+  for (const event of ['channelCreate', 'channelUpdate', 'channelDelete', 'voiceStateUpdate']) assert.equal(c.listenerCount(event), 0);
+});
+
+test('continuous channel changes bound discovery retries and leave cache invalid', async () => {
+  let fetches = 0;
+  const g = guild(A, []);
+  const discovery = new WorkerChannelDiscovery(client([g]));
+  g.channels.fetch = async () => {
+    fetches++;
+    discovery.invalidate();
+    return new Map([[B, channel(B, 'Changing party')]]);
+  };
+  assert.equal((await discovery.list()).ok, false);
+  assert.equal(fetches, 2);
+  assert.equal(discovery.cached(), null);
+});

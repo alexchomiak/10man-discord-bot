@@ -57,8 +57,12 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
   async function workerChannels(workerId, requestContext = {}, refresh = false) {
     if (!broker.getWorker(workerId)?.capabilities?.includes('operator-channels')) return null;
     requestContext.workerChannels ||= new Map();
-    if (!requestContext.workerChannels.has(workerId)) requestContext.workerChannels.set(workerId, broker.request('operator-channels', { userId, ...(requestContext.targetUserId ? { targetUserId: requestContext.targetUserId } : {}), ...(streamingGuildIds ? { guildIds: streamingGuildIds } : {}), ...(refresh ? { refresh: true } : {}) }, workerId));
+    requestContext.refreshedWorkers ||= new Set();
+    if (refresh && requestContext.refreshedWorkers.has(workerId)) refresh = false;
+    if (refresh) requestContext.refreshedWorkers.add(workerId);
+    if (refresh || !requestContext.workerChannels.has(workerId)) requestContext.workerChannels.set(workerId, broker.request('operator-channels', { userId, ...(requestContext.targetUserId ? { targetUserId: requestContext.targetUserId } : {}), ...(streamingGuildIds ? { guildIds: streamingGuildIds } : {}), ...(refresh ? { refresh: true } : {}) }, workerId));
     const result = await requestContext.workerChannels.get(workerId);
+    if (result?.cached === false) requestContext.refreshedWorkers.add(workerId);
     const channels = result?.ok ? (result.availableChannels || []).filter(channel => !streamingGuildIds || streamingGuildIds.includes(channel.guildId)) : [];
     if (requestContext.targetUserId && result?.targetVoice && channels.some(channel => channel.guildId === result.targetVoice.guildId && channel.id === result.targetVoice.channelId)) requestContext.targetVoice = { guildId: result.targetVoice.guildId, channelId: result.targetVoice.channelId };
     return channels;
@@ -73,7 +77,10 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
   async function canUseChannel(channelId, selectedGuildId = guildId, workerId, requestContext) {
     if (streamingGuildIds && !streamingGuildIds.includes(selectedGuildId)) return false;
     if (workerId) {
-      const channels = await workerChannels(workerId, requestContext);
+      let channels = await workerChannels(workerId, requestContext);
+      if (channels && !channels.some(channel => channel.guildId === selectedGuildId && channel.id === channelId)) {
+        channels = await workerChannels(workerId, requestContext, true);
+      }
       if (channels) return channels.some(channel => channel.guildId === selectedGuildId && channel.id === channelId);
     }
     if (!guildIds.includes(selectedGuildId)) return false;
@@ -100,6 +107,7 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     if (targetUserId || broker.getWorker(workerId)?.capabilities?.includes('operator-channels')) {
       requestContext.targetUserId = targetUserId || userId;
       await workerChannels(workerId, requestContext);
+      if (!requestContext.targetVoice) await workerChannels(workerId, requestContext, true);
       if (!requestContext.targetVoice) throw new PartyError('The selected worker could not find that user in an accessible voice channel. Supply an eligible guildId and channelId instead.');
       return requestContext.targetVoice;
     }

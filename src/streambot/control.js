@@ -81,7 +81,7 @@ class StreamControl {
     }).map(({ guildId, guildName, id, name, type }) => ({ guildId, guildName, id, name, type }));
     const targetChannel = payload.targetUserId && availableChannels.find(descriptor =>
       this.client?.guilds?.cache?.get(descriptor.guildId)?.voiceStates?.cache?.get(payload.targetUserId)?.channelId === descriptor.id);
-    return { ok: true, availableChannels,
+    return { ok: true, availableChannels, cached: result.cached === true,
       ...(targetChannel ? { targetVoice: { guildId: targetChannel.guildId, channelId: targetChannel.id } } : {}) };
   }
 
