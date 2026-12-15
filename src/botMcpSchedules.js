@@ -2,15 +2,16 @@
 const { getShareTvScheduleHint } = require('./streambot/sources');
 const { PartyError } = require('./partyManager');
 const ID = /^\d{17,20}$/;
-function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds[0], canUseChannel, currentVoice, voiceGuard, lobbyId, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
-  const allowed = new Set(allowedGuildIds);
-  const guild = id => { if (!ID.test(id || '') || !allowed.has(id)) throw new Error('Server is outside MCP access.'); };
+function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds?.[0], listWorkerChannels, canUseChannel, currentVoice, voiceGuard, lobbyId, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
+  const allowed = new Set(allowedGuildIds || []);
+  const inScope = id => allowedGuildIds === null || allowed.has(id);
+  const guild = id => { if (!ID.test(id || '') || !inScope(id)) throw new Error('Server is outside MCP access.'); };
   const tool = (name, description, properties, required, handler, readOnly = false) => ({
     name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
     annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: true }, handler
   });
   const text = { type: 'string', minLength: 1, maxLength: 2048 };
-  const permitted = async (guildId, channelId, workerId, requestContext) => allowed.has(guildId) && (!lobbyId || channelId !== lobbyId) &&
+  const permitted = async (guildId, channelId, workerId, requestContext) => inScope(guildId) && (!lobbyId || channelId !== lobbyId) &&
     (!canUseChannel || await canUseChannel(channelId, guildId, workerId, requestContext));
   async function filterDestinations(values, channelId) {
     const result = [];
@@ -27,7 +28,8 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
   async function activePlayback(args, operation, extra = {}, allowIdle = false) {
     worker(args.workerId);
     const requestContext = {};
-    if (operation === 'join' && !args.guildId && !args.channelId && currentVoice) args = { ...args, ...await currentVoice(args.workerId, requestContext) };
+    if (operation === 'join' && args.targetUserId !== undefined && (!ID.test(args.targetUserId) || args.guildId || args.channelId)) throw new PartyError('Provide targetUserId alone, or an explicit guildId and channelId.');
+    if (operation === 'join' && !args.guildId && !args.channelId && currentVoice) args = { ...args, ...await currentVoice(args.workerId, requestContext, args.targetUserId) };
     guild(args.guildId);
     if (!ID.test(args.channelId || '')) throw new PartyError('Provide a valid voice channel ID.');
     if (!await permitted(args.guildId, args.channelId, args.workerId, requestContext)) throw new PartyError('Voice destination is unavailable.');
@@ -37,7 +39,8 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
     if (joiningIdle && !current.capabilities?.includes('scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
     const moving = operation === 'join' && !joiningIdle && current.status?.alive && current.status?.inChannel &&
       (current.status.guildId !== args.guildId || current.status.channelId !== args.channelId);
-    if (moving && (!allowed.has(current.status.guildId))) throw new PartyError('Current voice destination is unavailable.');
+    if (moving && (!inScope(current.status.guildId))) throw new PartyError('Current voice destination is unavailable.');
+    if (moving && current.capabilities?.includes('operator-channels') && !await permitted(current.status.guildId, current.status.channelId, args.workerId, requestContext)) throw new PartyError('Current voice destination is unavailable.');
     if (moving && !current.capabilities?.includes('scoped-move')) throw new PartyError('Rebuild this worker before moving it.');
     if (!moving && !joiningIdle && (!current.status?.alive || !current.status.inChannel ||
         current.status.guildId !== args.guildId || current.status.channelId !== args.channelId)) {
@@ -67,10 +70,10 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
   }
   return [
     ...['join', 'pause', 'resume', 'skip', 'stop'].map(operation => tool(operation,
-      operation === 'join' ? 'Join or switch to an eligible voice destination. Omit guildId/channelId to join the configured operator’s current voice channel.' :
+      operation === 'join' ? 'Join or switch to an eligible voice destination. Omit guildId/channelId to join the configured operator’s current voice channel, or provide targetUserId to join a friend by exact Discord user ID.' :
         operation === 'stop' ? 'Stop playback and leave the selected active voice channel.' :
           operation + ' playback on the selected active worker.',
-      { workerId: text, guildId: text, channelId: text }, operation === 'join' ? ['workerId'] : ['workerId', 'guildId', 'channelId'],
+      { workerId: text, guildId: text, channelId: text, ...(operation === 'join' ? { targetUserId: text } : {}) }, operation === 'join' ? ['workerId'] : ['workerId', 'guildId', 'channelId'],
       args => activePlayback(args, operation))),
     ...['play', 'queue'].map(command => tool(command,
       command === 'play' ? 'Play exactly one of source or sources (ordered array, max 10), joining an idle worker if needed.' : 'Queue exactly one of source or sources (ordered array, max 10) on an already joined worker.',
@@ -103,18 +106,25 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
       if (typeof args.enabled !== 'boolean') throw new PartyError('Enabled must be a boolean.');
       return activePlayback(args, 'toggle-music-mode', { enabled: args.enabled });
     }),
-    tool('stream-workers', 'List streaming workers and permitted voice destinations.', {}, [], async () => ({
-      workers: await Promise.all(broker.listWorkers().map(async value => ({ id: value.id,
-        supportsScheduling: value.capabilities?.includes('scheduled-play') === true,
-        inVoice: value.status?.inChannel === true,
-        musicMode: value.musicMode === true,
-        supportsPlaybackControl: value.capabilities?.includes('scoped-playback') === true,
-        supportsStreamControl: value.capabilities?.includes('scoped-stream-control') === true,
-        supportsQueueManagement: value.capabilities?.includes('scoped-queue-management') === true,
-        currentChannel: value.status?.inChannel && await permitted(value.status.guildId, value.status.channelId)
-          ? { guildId: value.status.guildId, channelId: value.status.channelId } : null,
-        channels: (await filterDestinations(value.availableChannels || [], channel => channel.id))
-          .map(({ id, name, guildId, guildName }) => ({ id, name, guildId, guildName })) })))
+    tool('stream-workers', 'List streaming workers and permitted voice destinations. Optional refresh reloads worker discovery.', { workerId: text, refresh: { type: 'boolean' } }, [], async (args = {}) => ({
+      workers: await Promise.all((args.workerId ? [worker(args.workerId)] : broker.listWorkers()).map(async value => {
+        const requestContext = {};
+        const discovered = listWorkerChannels ? await listWorkerChannels(value.id, requestContext, args.refresh === true) : null;
+        const channels = [];
+        for (const channel of discovered || value.availableChannels || []) {
+          if (discovered ? inScope(channel.guildId) && (!lobbyId || channel.id !== lobbyId) : await permitted(channel.guildId, channel.id, value.id, requestContext)) channels.push({ id: channel.id, name: channel.name, guildId: channel.guildId, guildName: channel.guildName });
+        }
+        return { id: value.id,
+          supportsScheduling: value.capabilities?.includes('scheduled-play') === true,
+          inVoice: value.status?.inChannel === true,
+          musicMode: value.musicMode === true,
+          supportsPlaybackControl: value.capabilities?.includes('scoped-playback') === true,
+          supportsStreamControl: value.capabilities?.includes('scoped-stream-control') === true,
+          supportsQueueManagement: value.capabilities?.includes('scoped-queue-management') === true,
+          currentChannel: value.status?.inChannel && await permitted(value.status.guildId, value.status.channelId, value.id, requestContext)
+            ? { guildId: value.status.guildId, channelId: value.status.channelId } : null,
+          channels };
+      }))
     }), true),
     tool('stream-schedules', 'List scheduled streams for a worker in permitted servers.', { workerId: text }, ['workerId'],
       async args => ({ schedules: (await filterDestinations(schedules.list(args.workerId).filter(job => job.guildId === scheduleGuildId), job => job.channelId))

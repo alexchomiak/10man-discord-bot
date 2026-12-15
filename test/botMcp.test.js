@@ -145,3 +145,55 @@ test('configured MCP joins the operator in an allowed server visible only to the
   assert.equal((await join()).isError, true);
   assert.equal(calls.filter(call => call.operation === 'join').length, 1);
 });
+
+test('worker discovery lists and authorizes named and friend destinations without the primary guild', async () => {
+  const { Readable } = require('node:stream');
+  const home = '123456789012345678', external = '234567890123456789';
+  const channelId = '456789012345678901', userId = '345678901234567890';
+  const targetUserId = '567890123456789012', resource = 'https://bot.example/mcp';
+  const calls = [];
+  const worker = { id: 'one', capabilities: ['operator-channels', 'scoped-stream-control'], status: {}, availableChannels: [] };
+  const mcp = configureBotMcp({
+    env: { MCP_ENABLED: 'true', MCP_DISCORD_GUILD_ID: home, MCP_DISCORD_USER_ID: userId,
+      MCP_RESOURCE_URL: resource, MCP_OAUTH_ISSUER: 'https://auth.example',
+      MCP_OAUTH_INTROSPECTION_URL: 'https://auth.example/introspect', MCP_OAUTH_CLIENT_ID: 'id',
+      MCP_OAUTH_CLIENT_SECRET: 'secret', MCP_OAUTH_SUBJECT: 'operator' },
+    getClient: () => ({ isReady: () => false, guilds: { cache: new Map() } }), partyManager: { config: {} }, schedules: {},
+    broker: { getWorker: () => worker, listWorkers: () => [worker], request: async (operation, payload) => {
+      calls.push({ operation, payload });
+      return operation === 'operator-channels' ? { ok: true, availableChannels: [{ id: channelId, guildId: external, name: 'Friends', guildName: 'Other', members: ['private'] }],
+        ...([targetUserId, userId].includes(payload.targetUserId) ? { targetVoice: { guildId: external, channelId } } : {}) } : { ok: true };
+    } }, fetchImpl: async () => ({ ok: true, json: async () => ({ active: true, exp: Date.now() / 1000 + 60, aud: resource, sub: 'operator', scope: 'bot:control' }) })
+  });
+  async function invoke(command, args) {
+    const request = Readable.from([Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'discord-control', arguments: { command, arguments: args } } }))]);
+    Object.assign(request, { url: '/mcp', method: 'POST', headers: { authorization: 'Bearer token', 'content-type': 'application/json' } });
+    let response;
+    await mcp.handle(request, { writeHead(status) { assert.equal(status, 200); }, end(body) { response = JSON.parse(body); } });
+    return response.result;
+  }
+  let result = await invoke('list-stream-workers', { workerId: 'one', refresh: true });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(JSON.parse(result.content[0].text).workers[0].channels, [{ id: channelId, name: 'Friends', guildId: external, guildName: 'Other' }]);
+  assert.deepEqual(calls[0].payload, { userId, refresh: true });
+  calls.length = 0;
+  result = await invoke('join', { workerId: 'one', guildId: external, channelId });
+  assert.equal(JSON.parse(result.content[0].text).ok, true);
+  assert.deepEqual(calls.map(call => call.operation), ['operator-channels', 'join']);
+  assert.equal(calls[1].payload.expectedVoice.operatorMustBePresent, false);
+  calls.length = 0;
+  result = await invoke('join', { workerId: 'one', targetUserId });
+  assert.equal(JSON.parse(result.content[0].text).ok, true);
+  assert.deepEqual(calls.map(call => call.operation), ['operator-channels', 'join']);
+  assert.equal(calls[0].payload.targetUserId, targetUserId);
+  assert.equal(calls[1].payload.expectedVoice.targetUserId, targetUserId);
+  calls.length = 0;
+  result = await invoke('join', { workerId: 'one' });
+  assert.equal(JSON.parse(result.content[0].text).ok, true);
+  assert.equal(calls[0].payload.targetUserId, userId);
+  assert.equal(calls[1].payload.expectedVoice.targetUserId, userId);
+  result = await invoke('join', { workerId: 'one', targetUserId, guildId: external, channelId });
+  assert.equal(result.isError, true);
+  result = await invoke('join', { workerId: 'one', guildId: external, channelId: '678901234567890123' });
+  assert.equal(result.isError, true);
+});

@@ -2224,7 +2224,9 @@ class StreamManager {
       const channel = guild?.channels?.cache?.get(expected.operatorChannelId);
       const member = guild?.members?.cache?.get(expected.operatorUserId) || state?.member;
       const worker = guild?.members?.me || guild?.members?.cache?.get(this.client?.user?.id);
-      if (guild?.available === false || state?.channelId !== expected.operatorChannelId ||
+      if (guild?.available === false ||
+          (expected.operatorMustBePresent !== false && state?.channelId !== expected.operatorChannelId) ||
+          (expected.targetUserId && guild?.voiceStates?.cache?.get(expected.targetUserId)?.channelId !== expected.operatorChannelId) ||
           !canJoinChannel(channel, member) || !canJoinChannel(channel, worker)) return false;
     }
     if (expected.deadline && Date.now() >= expected.deadline) return false;

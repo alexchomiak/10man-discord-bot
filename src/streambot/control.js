@@ -36,12 +36,62 @@ class StreamControl {
     return detail;
   }
 
+  async _operatorChannels(payload) {
+    if (!/^\d{17,20}$/.test(payload.userId || '') ||
+        (payload.targetUserId !== undefined && !/^\d{17,20}$/.test(payload.targetUserId || ''))) return { ok: false, message: 'Invalid operator scope.' };
+    if (payload.guildIds !== undefined && (!Array.isArray(payload.guildIds) || payload.guildIds.length > 1000 ||
+        payload.guildIds.some(id => typeof id !== 'string' || !/^\d{17,20}$/.test(id)))) {
+      return { ok: false, message: 'Invalid server ID list.' };
+    }
+    // Keep the discovery cache at dashboard scope: broker voice updates publish it.
+    const result = await this.channelDiscovery.list({ refresh: payload.refresh === true });
+    if (!result.ok) return result;
+    const requested = payload.guildIds && new Set(payload.guildIds);
+    const descriptors = result.availableChannels.filter(channel => !requested || requested.has(channel.guildId));
+    const guildIds = [...new Set(descriptors.map(channel => channel.guildId))];
+    const members = new Map();
+    let cursor = 0;
+    const resolveMembers = async () => {
+      while (cursor < guildIds.length) {
+        const guildId = guildIds[cursor++];
+        const guild = this.client?.guilds?.cache?.get(guildId);
+        if (!guild || guild.available === false) continue;
+        let member = guild.members?.cache?.get(payload.userId);
+        if (!member && guild.members?.fetch) {
+          let timer;
+          try {
+            member = await Promise.race([
+              Promise.resolve().then(() => guild.members.fetch(payload.userId)),
+              new Promise(resolve => { timer = setTimeout(() => resolve(null), 4000); timer.unref?.(); })
+            ]);
+          } catch { member = null; }
+          finally { clearTimeout(timer); }
+          // Expected-voice guards run synchronously against this same cache.
+          if (member) guild.members?.cache?.set(payload.userId, member);
+        }
+        if (member) members.set(guildId, member);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, guildIds.length) }, resolveMembers));
+    const availableChannels = descriptors.filter(descriptor => {
+      const guild = this.client?.guilds?.cache?.get(descriptor.guildId);
+      const channel = guild?.channels?.cache?.get(descriptor.id);
+      const worker = guild?.members?.me || guild?.members?.cache?.get(this.client?.user?.id);
+      return guild?.available !== false && canJoinChannel(channel, worker) && canJoinChannel(channel, members.get(descriptor.guildId));
+    }).map(({ guildId, guildName, id, name, type }) => ({ guildId, guildName, id, name, type }));
+    const targetChannel = payload.targetUserId && availableChannels.find(descriptor =>
+      this.client?.guilds?.cache?.get(descriptor.guildId)?.voiceStates?.cache?.get(payload.targetUserId)?.channelId === descriptor.id);
+    return { ok: true, availableChannels,
+      ...(targetChannel ? { targetVoice: { guildId: targetChannel.guildId, channelId: targetChannel.id } } : {}) };
+  }
+
   async execute(operation, payload = {}) {
     const guildId = payload.guildId || this.config.guildId;
     const channelId = payload.channelId || this.config.streamChannelId;
     switch (operation) {
       case 'ping': return this._result(true, M.PONG);
       case 'list-channels': return this.channelDiscovery.list(payload);
+      case 'operator-channels': return this._operatorChannels(payload);
       case 'operator-voice': {
         if (!/^\d{17,20}$/.test(payload.userId || '') || !Array.isArray(payload.guildIds) || !payload.guildIds.length) return { ok: false, message: 'Invalid operator scope.' };
         const dashboardGuilds = new Set(this.config.dashboardServerIds || []);

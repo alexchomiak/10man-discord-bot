@@ -537,3 +537,64 @@ test('operator voice fallback is allowlisted, accessible and permission checked'
   allowed = true; state.channelId = 'moved';
   assert.equal(manager._matchesExpectedVoice(scope), false);
 });
+
+
+test('operator channels use worker discovery, cache fetched operator, and omit occupants', async () => {
+  const manager = harness();
+  const userId = '123456789012345678', guildId = '223456789012345678';
+  const openId = '323456789012345678', hiddenId = '423456789012345678', friendId = '523456789012345678';
+  const operator = { id: userId }, worker = { id: 'worker' };
+  let fetched = 0, discoveries = 0, allowed = true;
+  const open = { id: openId, name: 'Open', type: 2, permissionsFor: () => ({ has: () => allowed }) };
+  const hidden = { id: hiddenId, name: 'Hidden', type: 13,
+    permissionsFor: member => ({ has: () => member !== operator }) };
+  const channels = new Map([[openId, open], [hiddenId, hidden]]);
+  const guild = { name: 'Other server', channels: { cache: channels, fetch: async () => { discoveries++; return channels; } },
+    voiceStates: { cache: new Map([[friendId, { id: friendId, channelId: openId, member: { displayName: 'Private occupant' } }]]) },
+    members: { me: worker, cache: new Map(), fetch: async id => { fetched++; assert.equal(id, userId); return operator; } } };
+  manager.client.guilds = { cache: new Map([[guildId, guild]]) };
+  const control = new StreamControl({ streamManager: manager, client: manager.client });
+  const result = await control.execute('operator-channels', { userId, targetUserId: friendId });
+  assert.deepEqual(result, { ok: true, availableChannels: [{ guildId, guildName: 'Other server', id: openId, name: 'Open', type: 2 }],
+    targetVoice: { guildId, channelId: openId } });
+  assert.equal(fetched, 1);
+  assert.equal(guild.members.cache.get(userId), operator);
+  await control.execute('operator-channels', { userId });
+  assert.equal(fetched, 1);
+  assert.equal(discoveries, 1);
+  const discoveryKey = control.channelDiscovery.cache.key;
+  assert.deepEqual(await control.execute('operator-channels', { userId, guildIds: [] }), { ok: true, availableChannels: [] });
+  assert.equal(control.channelDiscovery.cache.key, discoveryKey);
+  assert.equal(control.channelDiscovery.cached().availableChannels.length, 2);
+  manager.voiceLink = null;
+  const scope = { idle: true, operatorUserId: userId, operatorGuildId: guildId, operatorChannelId: openId };
+  assert.equal(manager._matchesExpectedVoice(scope), false);
+  scope.operatorMustBePresent = false;
+  assert.equal(manager._matchesExpectedVoice(scope), true);
+  scope.targetUserId = friendId;
+  assert.equal(manager._matchesExpectedVoice(scope), true);
+  guild.voiceStates.cache.get(friendId).channelId = hiddenId;
+  assert.equal(manager._matchesExpectedVoice(scope), false);
+  guild.voiceStates.cache.get(friendId).channelId = openId;
+  allowed = false;
+  assert.equal(manager._matchesExpectedVoice(scope), false);
+  assert.deepEqual((await control.execute('operator-channels', { userId, targetUserId: friendId })).availableChannels, []);
+  allowed = true;
+  guild.voiceStates.cache.get(friendId).channelId = hiddenId;
+  assert.equal((await control.execute('operator-channels', { userId, targetUserId: friendId })).targetVoice, undefined);
+  const failedGuildId = '723456789012345678';
+  const failedChannel = { ...open, id: '823456789012345678' };
+  const failedChannels = new Map([[failedChannel.id, failedChannel]]);
+  manager.client.guilds.cache.set(failedGuildId, { ...guild, name: 'Z missing operator',
+    channels: { cache: failedChannels, fetch: async () => failedChannels },
+    members: { me: worker, cache: new Map(), fetch: async () => { throw new Error('Unknown member'); } } });
+  const partial = await control.execute('operator-channels', { userId, refresh: true });
+  assert.deepEqual(partial.availableChannels.map(item => item.guildId), [guildId]);
+  manager.client.guilds.cache.delete(failedGuildId);
+  const dashboard = await control.execute('list-channels', { refresh: true });
+  assert.equal(dashboard.availableChannels.length, 2);
+  assert.equal((await control.execute('operator-channels', { userId: 'bad' })).ok, false);
+  assert.equal((await control.execute('operator-channels', { userId, guildIds: ['bad'] })).ok, false);
+  control.config.dashboardServerIds = ['623456789012345678'];
+  assert.deepEqual(await control.execute('operator-channels', { userId, guildIds: [guildId] }), { ok: true, availableChannels: [] });
+});

@@ -193,3 +193,27 @@ test('join-me moves an active worker to the operator’s channel in another serv
   await assert.rejects(join({ workerId: 'one' }), /cannot access/);
   assert.equal(calls.length, 1);
 });
+
+test('discovered streaming scope keeps schedules home-only and checks both move destinations', async () => {
+  const external = '345678901234567890', channelId = '234567890123456789', sourceChannel = '456789012345678901';
+  let sourceAllowed = false;
+  const calls = [];
+  const tools = createScheduleTools({ allowedGuildIds: null, scheduleGuildId: guildId,
+    canUseChannel: async (id, server) => server === external && (id === channelId || sourceAllowed && id === sourceChannel),
+    currentVoice: async () => ({ guildId: external, channelId }),
+    broker: { getWorker: () => ({ capabilities: ['operator-channels', 'scoped-stream-control', 'scoped-move'],
+      status: { alive: true, inChannel: true, guildId: external, channelId: sourceChannel },
+      availableChannels: [{ id: channelId, guildId: external }] }),
+      request: async (...args) => { calls.push(args); return { ok: true }; } },
+    schedules: { list: () => [{ id: 'external', guildId: external, channelId }] }
+  });
+  const invoke = (name, args) => tools.find(tool => tool.name === name).handler(args);
+  await assert.rejects(invoke('join', { workerId: 'one' }), /Current voice destination/);
+  assert.equal(calls.length, 0);
+  sourceAllowed = true;
+  assert.equal((await invoke('join', { workerId: 'one' })).ok, true);
+  assert.equal(calls[0][0], 'move');
+  assert.deepEqual(calls[0][1].expectedVoice, { guildId: external, channelId: sourceChannel });
+  assert.deepEqual(await invoke('stream-schedules', { workerId: 'one' }), { schedules: [] });
+  await assert.rejects(invoke('schedule-stream', { workerId: 'one', guildId: external, channelId }), /home server/);
+});

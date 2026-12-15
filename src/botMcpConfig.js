@@ -53,6 +53,16 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
   const guildId = env.MCP_DISCORD_GUILD_ID;
   const userId = env.MCP_DISCORD_USER_ID;
   const guildIds = [...new Set([guildId, ...extraGuildIds])];
+  const streamingGuildIds = extraGuildIds.length ? guildIds : null;
+  async function workerChannels(workerId, requestContext = {}, refresh = false) {
+    if (!broker.getWorker(workerId)?.capabilities?.includes('operator-channels')) return null;
+    requestContext.workerChannels ||= new Map();
+    if (!requestContext.workerChannels.has(workerId)) requestContext.workerChannels.set(workerId, broker.request('operator-channels', { userId, ...(requestContext.targetUserId ? { targetUserId: requestContext.targetUserId } : {}), ...(streamingGuildIds ? { guildIds: streamingGuildIds } : {}), ...(refresh ? { refresh: true } : {}) }, workerId));
+    const result = await requestContext.workerChannels.get(workerId);
+    const channels = result?.ok ? (result.availableChannels || []).filter(channel => !streamingGuildIds || streamingGuildIds.includes(channel.guildId)) : [];
+    if (requestContext.targetUserId && result?.targetVoice && channels.some(channel => channel.guildId === result.targetVoice.guildId && channel.id === result.targetVoice.channelId)) requestContext.targetVoice = { guildId: result.targetVoice.guildId, channelId: result.targetVoice.channelId };
+    return channels;
+  }
   const resourceUrl = httpsUrl(env.MCP_RESOURCE_URL);
   const authenticate = createOAuthIntrospectionAuthenticator({
     resource: resourceUrl.href, introspectionUrl: env.MCP_OAUTH_INTROSPECTION_URL,
@@ -61,6 +71,12 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     subject: env.MCP_OAUTH_SUBJECT, scope, fetchImpl
   });
   async function canUseChannel(channelId, selectedGuildId = guildId, workerId, requestContext) {
+    if (streamingGuildIds && !streamingGuildIds.includes(selectedGuildId)) return false;
+    if (workerId) {
+      const channels = await workerChannels(workerId, requestContext);
+      if (channels) return channels.some(channel => channel.guildId === selectedGuildId && channel.id === channelId);
+    }
+    if (!guildIds.includes(selectedGuildId)) return false;
     const client = getClient();
     if (!client.isReady()) return false;
     const guild = client.guilds.cache.get(selectedGuildId);
@@ -80,11 +96,17 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     const voice = await requestContext.operatorVoice;
     return voice?.ok && guildIds.includes(voice.guildId) ? { guildId: voice.guildId, channelId: voice.channelId } : null;
   }
-  async function currentVoice(workerId, requestContext) {
+  async function currentVoice(workerId, requestContext = {}, targetUserId) {
+    if (targetUserId || broker.getWorker(workerId)?.capabilities?.includes('operator-channels')) {
+      requestContext.targetUserId = targetUserId || userId;
+      await workerChannels(workerId, requestContext);
+      if (!requestContext.targetVoice) throw new PartyError('The selected worker could not find that user in an accessible voice channel. Supply an eligible guildId and channelId instead.');
+      return requestContext.targetVoice;
+    }
     const matches = [];
     const client = getClient();
     if (!client.isReady()) throw new PartyError('Discord is reconnecting. Try again shortly.');
-    for (const id of guildIds) {
+    for (const id of streamingGuildIds || [...client.guilds.cache.keys()]) {
       const guild = client.guilds.cache.get(id);
       const channelId = guild?.voiceStates?.cache.get(userId)?.channelId;
       if (channelId && await canUseChannel(channelId, id)) matches.push({ guildId: id, channelId });
@@ -98,7 +120,12 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     authenticate, resourceUrl: resourceUrl.href, authorizationServers: [env.MCP_OAUTH_ISSUER], scope,
     tools: [createControlTool([
       ...createVoiceTools({ getClient, partyManager, guildIds: [guildId], userId }),
-      ...createScheduleTools({ broker, schedules, allowedGuildIds: guildIds, currentVoice, voiceGuard: async (workerId, selectedGuildId, channelId, requestContext) => {
+      ...createScheduleTools({ broker, schedules, allowedGuildIds: streamingGuildIds, scheduleGuildId: guildId, listWorkerChannels: workerChannels, currentVoice, voiceGuard: async (workerId, selectedGuildId, channelId, requestContext) => {
+        const channels = await workerChannels(workerId, requestContext);
+        if (channels) {
+          if (!channels.some(channel => channel.guildId === selectedGuildId && channel.id === channelId)) throw new PartyError('Voice destination is unavailable.');
+          return { operatorUserId: userId, operatorGuildId: selectedGuildId, operatorChannelId: channelId, operatorMustBePresent: false, ...(requestContext.targetUserId ? { targetUserId: requestContext.targetUserId } : {}) };
+        }
         if (getClient().guilds.cache.get(selectedGuildId)?.available) return {};
         if (!await canUseChannel(channelId, selectedGuildId, workerId, requestContext)) throw new PartyError('Voice destination is unavailable.');
         return { operatorUserId: userId, operatorGuildId: selectedGuildId, operatorChannelId: channelId };
