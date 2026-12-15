@@ -420,3 +420,19 @@ test('YouTube quality refresh refuses a live stream that became an archive', asy
     assert.equal(h.manager.videoQuality().height, 1080);
   } finally { sources.resolveSource = original; }
 });
+
+test('scoped playback rejects moved targets before queue or mode side effects', async () => {
+  const manager = harness();
+  manager.voiceLink.streamer = { voiceConnection: {} };
+  const expectedVoice = { guildId: 'g', channelId: 'c' };
+  manager.voiceLink.channelId = 'moved';
+  assert.equal((await manager.start({ guildId: 'g', channelId: 'c', streamUrl: 'https://example.com/video', expectedVoice })).ok, false);
+  assert.equal((await manager.startPlaylist({ guildId: 'g', channelId: 'c', entries: entries(2),
+    firstResolved: { available: true }, expectedVoice })).ok, false);
+  assert.equal((await manager.toggleMusicMode(true, expectedVoice)).ok, false);
+  assert.equal(manager.voiceLink.pipeline.enqueue.length, 0);
+  manager.voiceLink.channelId = 'c';
+  manager.preparePlayback = async value => { manager.voiceLink.channelId = 'moved'; return value; };
+  assert.equal((await manager.start({ guildId: 'g', channelId: 'c', streamUrl: 'https://example.com/video', expectedVoice })).ok, false);
+  assert.equal(manager.voiceLink.pipeline.enqueue.length, 0);
+});

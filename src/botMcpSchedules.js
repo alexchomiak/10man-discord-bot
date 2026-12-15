@@ -24,11 +24,45 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
     if (!value) throw new Error('Worker is offline.');
     return value;
   };
+  async function activePlayback(args, operation, extra) {
+    guild(args.guildId);
+    if (!ID.test(args.channelId || '')) throw new PartyError('Provide a valid voice channel ID.');
+    if (!await permitted(args.guildId, args.channelId)) throw new PartyError('Voice destination is unavailable.');
+    const current = worker(args.workerId);
+    if (!current.capabilities?.includes('scoped-playback')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
+    if (!current.status?.alive || !current.status.inChannel ||
+        current.status.guildId !== args.guildId || current.status.channelId !== args.channelId) {
+      throw new PartyError('The worker must already be active in the selected voice channel.');
+    }
+    const result = await broker.request(operation, {
+      ...extra, guildId: args.guildId, channelId: args.channelId,
+      expectedVoice: { guildId: args.guildId, channelId: args.channelId }, requestedBy: 'mcp'
+    }, args.workerId);
+    return { ok: result?.ok === true,
+      ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : { enabled: result?.musicMode === true }),
+      ...(!result?.ok ? { error: 'Worker rejected the operation. Check its active voice destination and configuration.' } : {}) };
+  }
   return [
+    tool('queue', 'Add one source or playlist to an already joined worker using the same resolver and FIFO behavior as the web app.', {
+      workerId: text, guildId: text, channelId: text, source: text
+    }, ['workerId', 'guildId', 'channelId', 'source'], async args => {
+      if (typeof args.source !== 'string' || !args.source.trim() || args.source.length > 2048) throw new PartyError('Enter a media URL or ShareTV slug.');
+      return activePlayback(args, 'play', { source: args.source.trim() });
+    }),
+    tool('set-music-mode', 'Set music mode explicitly on an already joined worker. Switching modes can briefly buffer current playback.', {
+      workerId: text, guildId: text, channelId: text, enabled: { type: 'boolean' }
+    }, ['workerId', 'guildId', 'channelId', 'enabled'], async args => {
+      if (typeof args.enabled !== 'boolean') throw new PartyError('Enabled must be a boolean.');
+      return activePlayback(args, 'toggle-music-mode', { enabled: args.enabled });
+    }),
     tool('stream-workers', 'List streaming workers and permitted voice destinations.', {}, [], async () => ({
       workers: await Promise.all(broker.listWorkers().map(async value => ({ id: value.id,
         supportsScheduling: value.capabilities?.includes('scheduled-play') === true,
         inVoice: value.status?.inChannel === true,
+        musicMode: value.musicMode === true,
+        supportsPlaybackControl: value.capabilities?.includes('scoped-playback') === true,
+        currentChannel: value.status?.inChannel && await permitted(value.status.guildId, value.status.channelId)
+          ? { guildId: value.status.guildId, channelId: value.status.channelId } : null,
         channels: (await filterDestinations(value.availableChannels || [], channel => channel.id))
           .map(({ id, name, guildId, guildName }) => ({ id, name, guildId, guildName })) })))
     }), true),

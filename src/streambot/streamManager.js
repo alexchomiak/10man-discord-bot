@@ -2080,8 +2080,9 @@ class StreamManager {
     catch (error) { this._verbose(`music queue artwork update skipped: ${error.message}`); }
   }
 
-  async toggleMusicMode(desiredEnabled) {
+  async toggleMusicMode(desiredEnabled, expectedVoice) {
     return this._serialize(async () => {
+      if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed. Try again.' };
       if (desiredEnabled !== undefined && typeof desiredEnabled !== 'boolean') return { ok: false, message: 'Enabled must be a boolean.' };
       const enabled = desiredEnabled === undefined ? !this.musicMode : desiredEnabled;
       if (enabled === this.musicMode) return { ok: true, enabled, restarted: false };
@@ -2193,6 +2194,12 @@ class StreamManager {
     });
   }
 
+  _matchesExpectedVoice(expected) {
+    return this.voiceLink && this.voiceLink.guildId === expected.guildId &&
+      this.voiceLink.channelId === expected.channelId && !!this.voiceLink.pipeline &&
+      !this.voiceLink.closing && !!this.voiceLink.streamer?.voiceConnection;
+  }
+
   async start(args = {}) {
     const { guildId, channelId, streamUrl, videoUrl, audioUrl, isLive, totalDurationSec } = args;
     if (!guildId || !channelId) return { ok: false, message: M.STREAM_NEED_CHANNEL };
@@ -2201,9 +2208,11 @@ class StreamManager {
       return { ok: false, message: M.STREAM_BAD_URL };
     }
     const result = await this._serialize(async () => {
+      if (args.expectedVoice && (guildId !== args.expectedVoice.guildId || channelId !== args.expectedVoice.channelId || !this._matchesExpectedVoice(args.expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
       const channel = this.client.channels.cache.get(channelId) || await this.client.channels.fetch(channelId);
       if (!channel) return { ok: false, message: M.STREAM_NO_CHANNEL };
       const videoModule = await this.preparePlayback(await this._video());
+      if (args.expectedVoice && (guildId !== args.expectedVoice.guildId || channelId !== args.expectedVoice.channelId || !this._matchesExpectedVoice(args.expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
       const r = await this._ensureVoiceLink(guildId, channelId, videoModule);
       if (!r.ok) return r;
       const link = r.voiceLink;
@@ -2273,12 +2282,13 @@ class StreamManager {
     return result;
   }
 
-  async startPlaylist({ guildId, channelId, entries, firstResolved } = {}) {
+  async startPlaylist({ guildId, channelId, entries, firstResolved, expectedVoice } = {}) {
     if (!guildId || !channelId) return { ok: false, message: M.STREAM_NEED_CHANNEL };
     if (!Array.isArray(entries) || !entries.length || !firstResolved?.available) {
       return { ok: false, message: 'The YouTube playlist has no playable entries.' };
     }
     const result = await this._serialize(async () => {
+      if (expectedVoice && (guildId !== expectedVoice.guildId || channelId !== expectedVoice.channelId || !this._matchesExpectedVoice(expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
       const channel = this.client.channels.cache.get(channelId) || await this.client.channels.fetch(channelId);
       if (!channel) return { ok: false, message: M.STREAM_NO_CHANNEL };
       const existing = this.voiceLink?.guildId === guildId && this.voiceLink?.channelId === channelId
@@ -2292,6 +2302,7 @@ class StreamManager {
       if (needed > available) return { ok: false,
         message: `Playlist needs ${needed} queue slots, but only ${available} are free. Increase the queue limit in admin settings or clear the queue.` };
       const videoModule = await this.preparePlayback(await this._video());
+      if (expectedVoice && (guildId !== expectedVoice.guildId || channelId !== expectedVoice.channelId || !this._matchesExpectedVoice(expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
       const r = await this._ensureVoiceLink(guildId, channelId, videoModule);
       if (!r.ok) return r;
       const link = r.voiceLink;

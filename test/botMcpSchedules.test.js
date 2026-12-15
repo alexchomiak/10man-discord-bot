@@ -37,3 +37,30 @@ test('catalog credentials go only to configured origin and results exclude forei
   assert.equal(request.options.redirect, 'error');
   assert.equal(request.options.headers['X-API-Key'], 'secret');
 });
+
+test('queue and music mode pin the active permitted worker destination and require new worker capability', async () => {
+  const channelId = '234567890123456789';
+  let current = { capabilities: ['scoped-playback'], status: { alive: true, inChannel: true, guildId, channelId } };
+  const calls = [];
+  const tools = createScheduleTools({ allowedGuildIds: [guildId], broker: {
+    getWorker: () => current, request: async (...args) => { calls.push(args); return { ok: true, musicMode: true }; }
+  }, schedules: {} });
+  const invoke = (name, args) => tools.find(tool => tool.name === name).handler(args);
+  const args = { workerId: 'one', guildId, channelId };
+  for (const source of ['https://youtube.com/watch?v=video&list=playlist', 'https://twitch.tv/primevideo', 'https://jellyfin.example/movie', 'share-slug']) {
+    assert.equal((await invoke('queue', { ...args, source })).ok, true);
+    assert.deepEqual(calls.at(-1), ['play', {
+      guildId, channelId, source, expectedVoice: { guildId, channelId }, requestedBy: 'mcp'
+    }, 'one']);
+  }
+  await invoke('set-music-mode', { ...args, enabled: false });
+  assert.equal(calls.at(-1)[0], 'toggle-music-mode');
+  assert.equal(calls.at(-1)[1].enabled, false);
+  await assert.rejects(invoke('queue', { ...args, source: ' ' }), /Enter/);
+  await assert.rejects(invoke('set-music-mode', { ...args, enabled: 'false' }), /boolean/);
+  current = { ...current, status: { ...current.status, channelId: 'other' } };
+  await assert.rejects(invoke('queue', { ...args, source: 'https://youtube.com/watch?v=x' }), /already be active/);
+  current.capabilities = ['play'];
+  await assert.rejects(invoke('queue', { ...args, source: 'x' }), /Rebuild/);
+  assert.equal(calls.length, 5);
+});

@@ -88,7 +88,7 @@ class StreamControl {
       }
       case 'toggle-music-mode': {
         if (payload.enabled !== undefined && typeof payload.enabled !== 'boolean') return this._result(false, 'Enabled must be a boolean.');
-        const r = await this.streamManager.toggleMusicMode(payload.enabled);
+        const r = await this.streamManager.toggleMusicMode(payload.enabled, payload.expectedVoice);
         return this._result(r.ok === true, r.message || `Music Mode ${r.enabled ? 'on' : 'off'}.`, {
           detail: this._detail(r, ['enabled', 'restarted'])
         });
@@ -228,7 +228,7 @@ class StreamControl {
           const first = await this.resolveSource(resolved.entries[0].sourceInput, sourceConfig);
           if (!first?.available) return this._result(false, first?.note || 'The first playlist video is unavailable.');
           const r = await this.streamManager.startPlaylist({ guildId, channelId,
-            entries: resolved.entries, firstResolved: first });
+            entries: resolved.entries, firstResolved: first, expectedVoice: payload.expectedVoice });
           return this._result(r.ok === true,
             r.ok ? `Queued ${r.count} videos from ${resolved.title || 'the YouTube playlist'}.` : r.message,
             { detail: this._detail(r, ['count', 'queued', 'chained', 'gaps']),
@@ -240,6 +240,7 @@ class StreamControl {
         const r = await this.streamManager.start({
           guildId, channelId,
           sourceInput: input,
+          expectedVoice: payload.expectedVoice,
           youtubeSourceHeight: resolved.youtubeSourceHeight,
           youtubeResolvedAt: resolved.youtubeResolvedAt,
           browserPageUrl: resolved.browserPageUrl || null,
