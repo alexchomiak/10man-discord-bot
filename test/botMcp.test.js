@@ -89,3 +89,59 @@ test('configured MCP publishes exactly discord-control and all twenty-two subcom
     'schedule-stream', 'cancel-stream-schedule', 'sharetv-create-link', 'sharetv-schedule-hint', 'sharetv-catalog'
   ]);
 });
+
+test('configured MCP joins the operator in an allowed server visible only to the selected worker', async () => {
+  const { Readable } = require('node:stream');
+  const resource = 'https://bot.example/mcp';
+  const home = '123456789012345678', external = '234567890123456789';
+  const userId = '345678901234567890', channelId = '456789012345678901';
+  const other = '567890123456789012';
+  const calls = [];
+  let operatorGuild = external;
+  const mcp = configureBotMcp({
+    env: { MCP_ENABLED: 'true', MCP_DISCORD_GUILD_ID: home, MCP_DISCORD_USER_ID: userId,
+      STREAM_DASHBOARD_SERVER_IDS: external, MCP_RESOURCE_URL: resource,
+      MCP_OAUTH_ISSUER: 'https://auth.example', MCP_OAUTH_INTROSPECTION_URL: 'https://auth.example/introspect',
+      MCP_OAUTH_CLIENT_ID: 'id', MCP_OAUTH_CLIENT_SECRET: 'secret', MCP_OAUTH_SUBJECT: 'operator' },
+    getClient: () => ({ isReady: () => true, guilds: { cache: new Map() } }),
+    partyManager: { config: {} }, schedules: {},
+    broker: {
+      getWorker: () => ({ capabilities: ['operator-voice', 'scoped-stream-control', 'scoped-move'],
+        availableChannels: [{ guildId: external, id: channelId }] }),
+      request: async (operation, payload, workerId) => {
+        calls.push({ operation, payload, workerId });
+        return operation === 'operator-voice' ? { ok: true, guildId: operatorGuild, channelId } : { ok: true };
+      }
+    },
+    fetchImpl: async () => ({ ok: true, json: async () => ({
+      active: true, exp: Date.now() / 1000 + 60, aud: resource, sub: 'operator', scope: 'bot:control'
+    }) })
+  });
+  async function join() {
+    const request = Readable.from([Buffer.from(JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'discord-control', arguments: { command: 'join', arguments: { workerId: 'one' } } }
+    }))]);
+    Object.assign(request, { url: '/mcp', method: 'POST',
+      headers: { authorization: 'Bearer token', 'content-type': 'application/json' } });
+    let response;
+    await mcp.handle(request, {
+      writeHead(status) { assert.equal(status, 200); },
+      end(body) { response = JSON.parse(body); }
+    });
+    return response.result;
+  }
+  assert.deepEqual(JSON.parse((await join()).content[0].text), { ok: true, guildId: external, channelId });
+  assert.deepEqual(calls.map(call => call.operation), ['operator-voice', 'join']);
+  const lookup = calls.find(call => call.operation === 'operator-voice');
+  assert.equal(lookup.workerId, 'one');
+  assert.equal(lookup.payload.userId, userId);
+  assert.deepEqual(lookup.payload.guildIds, [home, external]);
+  assert.deepEqual(calls.at(-1).payload.expectedVoice, {
+    idle: true, guildId: external, channelId, operatorUserId: userId,
+    operatorGuildId: external, operatorChannelId: channelId
+  });
+  operatorGuild = other;
+  assert.equal((await join()).isError, true);
+  assert.equal(calls.filter(call => call.operation === 'join').length, 1);
+});

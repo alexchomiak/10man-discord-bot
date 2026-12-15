@@ -486,3 +486,54 @@ test('play batch reports all inputs after expiry or changed scope without resolv
     assert.ok(result.status);
   }
 });
+
+test('scoped moves validate destination access and stale scope before replacing stream', async () => {
+  const manager = harness();
+  manager.voiceLink.streamer = { voiceConnection: {} };
+  const expected = { guildId: 'g', channelId: 'c' };
+  let allowed = false, moved = 0, fetched = 0;
+  const target = { id: 'dest', guildId: 'other', type: 2,
+    permissionsFor: () => ({ has: () => allowed }),
+    guild: { members: { fetchMe: async () => ({}) } } };
+  manager.client.channels.fetch = async () => { fetched++; return target; };
+  manager._moveVoiceLinkLocked = async (g, c, reason, scope) => {
+    moved++; assert.equal(g, 'other'); assert.equal(c, 'dest'); assert.equal(scope, expected);
+    return { ok: true };
+  };
+  assert.equal((await manager.moveChannel('other', 'dest', expected)).ok, false);
+  assert.equal(moved, 0);
+  allowed = true;
+  assert.equal((await manager.moveChannel('other', 'dest', expected)).ok, true);
+  assert.equal(moved, 1);
+  manager.voiceLink.channelId = 'changed';
+  const before = fetched;
+  assert.equal((await manager.moveChannel('other', 'dest', expected)).ok, false);
+  // Initial destination resolution is read-only; no locked access refresh runs.
+  assert.equal(fetched, before + 1);
+  assert.equal(moved, 1);
+});
+
+test('operator voice fallback is allowlisted, accessible and permission checked', async () => {
+  const manager = harness();
+  const userId = '123456789012345678', guildId = '223456789012345678', channelId = '323456789012345678';
+  const state = { channelId };
+  let allowed = true;
+  const channel = { type: 2, permissionsFor: () => ({ has: () => allowed }) };
+  const guild = { voiceStates: { cache: new Map([[userId, state]]) },
+    channels: { cache: new Map([[channelId, channel]]) }, members: { me: {}, cache: new Map([[userId, {}]]) } };
+  manager.client.guilds = { cache: new Map([[guildId, guild]]) };
+  const control = new StreamControl({ streamManager: manager, client: manager.client });
+  assert.deepEqual(await control.execute('operator-voice', { userId, guildIds: [guildId] }), { ok: true, guildId, channelId });
+  assert.equal((await control.execute('operator-voice', { userId, guildIds: ['423456789012345678'] })).ok, false);
+  control.config.dashboardServerIds = ['423456789012345678'];
+  assert.equal((await control.execute('operator-voice', { userId, guildIds: [guildId] })).ok, false);
+  delete control.config.dashboardServerIds;
+  const scope = { idle: true, operatorUserId: userId, operatorGuildId: guildId, operatorChannelId: channelId };
+  manager.voiceLink = null;
+  assert.equal(manager._matchesExpectedVoice(scope), true);
+  allowed = false;
+  assert.equal((await control.execute('operator-voice', { userId, guildIds: [guildId] })).ok, false);
+  assert.equal(manager._matchesExpectedVoice(scope), false);
+  allowed = true; state.channelId = 'moved';
+  assert.equal(manager._matchesExpectedVoice(scope), false);
+});

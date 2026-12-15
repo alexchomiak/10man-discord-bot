@@ -1,4 +1,5 @@
 'use strict';
+const { canJoinChannel } = require('../workerChannels');
 const { presenceText } = require('./presenceMetadata');
 
 const { ContentNickname } = require('./contentNickname');
@@ -2217,6 +2218,15 @@ class StreamManager {
   }
 
   _matchesExpectedVoice(expected) {
+    if (expected.operatorUserId) {
+      const guild = this.client?.guilds?.cache?.get(expected.operatorGuildId);
+      const state = guild?.voiceStates?.cache?.get(expected.operatorUserId);
+      const channel = guild?.channels?.cache?.get(expected.operatorChannelId);
+      const member = guild?.members?.cache?.get(expected.operatorUserId) || state?.member;
+      const worker = guild?.members?.me || guild?.members?.cache?.get(this.client?.user?.id);
+      if (guild?.available === false || state?.channelId !== expected.operatorChannelId ||
+          !canJoinChannel(channel, member) || !canJoinChannel(channel, worker)) return false;
+    }
     if (expected.deadline && Date.now() >= expected.deadline) return false;
     if (expected.idle === true) return !this.voiceLink;
     return this.voiceLink && this.voiceLink.guildId === expected.guildId &&
@@ -2539,21 +2549,39 @@ class StreamManager {
     return this._serialize(() => this._moveVoiceLinkLocked(state.guild_id || this.voiceLink?.guildId, state.channel_id, 'external'));
   }
 
-  async moveChannel(guildId, channelId) {
+  async moveChannel(guildId, channelId, expectedVoice) {
     if (!guildId || !channelId) return { ok: false, message: M.STREAM_NEED_CHANNEL };
     const channel = this.client.channels.cache.get(channelId) || await this.client.channels.fetch(channelId).catch(() => null);
     if (!channel || channel.guildId && channel.guildId !== guildId ||
         channel.type != null && ![2, 13, 'GUILD_VOICE', 'GUILD_STAGE_VOICE'].includes(channel.type)) {
       return { ok: false, message: M.STREAM_NO_CHANNEL };
     }
-    if (!this.voiceLink) return this.ensureChannel(guildId, channelId);
+    if (!this.voiceLink) return this.ensureChannel(guildId, channelId, expectedVoice);
     const requested = { channelId, until: Date.now() + 30000 };
     this._requestedMove = requested;
-    try { return await this._serialize(() => this._moveVoiceLinkLocked(guildId, channelId, 'dashboard')); }
+    try { return await this._serialize(async () => {
+      if (expectedVoice) {
+        if (!this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed.' };
+        // Refresh access before replacing a healthy source connection. A failed
+        // fetch is a failed move, never permission to tear down the old stream.
+        let target, member;
+        try {
+          target = await this.client.channels.fetch(channelId, { force: true });
+          const guild = target?.guild || this.client.guilds?.cache?.get(guildId);
+          member = guild?.members?.fetchMe ? await guild.members.fetchMe({ force: true })
+            : await guild?.members?.fetch?.({ user: this.client.user.id, force: true });
+        } catch {}
+        if (String(target?.guildId || target?.guild?.id || '') !== String(guildId) || !canJoinChannel(target, member)) {
+          return { ok: false, message: 'Voice channel unavailable to this worker.' };
+        }
+        if (!this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed.' };
+      }
+      return this._moveVoiceLinkLocked(guildId, channelId, 'dashboard', expectedVoice);
+    }); }
     finally { if (this._requestedMove === requested) this._requestedMove = null; }
   }
 
-  async _moveVoiceLinkLocked(guildId, channelId, reason) {
+  async _moveVoiceLinkLocked(guildId, channelId, reason, expectedVoice) {
       const oldLink = this.voiceLink;
       if (!oldLink || oldLink.closing || oldLink.channelId === channelId && oldLink.guildId === guildId) {
         return { ok: true, ignored: true };
@@ -2573,6 +2601,7 @@ class StreamManager {
       this._voiceMoveTarget = { guildId, channelId };
       try {
         const videoModule = await this.preparePlayback(await this._video());
+        if (expectedVoice && !this._matchesExpectedVoice(expectedVoice)) return { ok: false, message: 'Voice destination changed.' };
         const joined = await this._ensureVoiceLink(guildId, channelId, videoModule);
         if (!joined.ok) return joined;
         const newLink = joined.voiceLink;

@@ -2,7 +2,7 @@
 const { getShareTvScheduleHint } = require('./streambot/sources');
 const { PartyError } = require('./partyManager');
 const ID = /^\d{17,20}$/;
-function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseChannel, lobbyId, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
+function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds[0], canUseChannel, currentVoice, voiceGuard, lobbyId, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
   const allowed = new Set(allowedGuildIds);
   const guild = id => { if (!ID.test(id || '') || !allowed.has(id)) throw new Error('Server is outside MCP access.'); };
   const tool = (name, description, properties, required, handler, readOnly = false) => ({
@@ -10,8 +10,8 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
     annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: true }, handler
   });
   const text = { type: 'string', minLength: 1, maxLength: 2048 };
-  const permitted = async (guildId, channelId) => allowed.has(guildId) && (!lobbyId || channelId !== lobbyId) &&
-    (!canUseChannel || await canUseChannel(channelId));
+  const permitted = async (guildId, channelId, workerId, requestContext) => allowed.has(guildId) && (!lobbyId || channelId !== lobbyId) &&
+    (!canUseChannel || await canUseChannel(channelId, guildId, workerId, requestContext));
   async function filterDestinations(values, channelId) {
     const result = [];
     for (const value of values) {
@@ -21,25 +21,33 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
   }
   const worker = id => {
     const value = broker.getWorker(id);
-    if (!value) throw new Error('Worker is offline.');
+    if (!value) throw new PartyError('Worker is offline.');
     return value;
   };
   async function activePlayback(args, operation, extra = {}, allowIdle = false) {
+    worker(args.workerId);
+    const requestContext = {};
+    if (operation === 'join' && !args.guildId && !args.channelId && currentVoice) args = { ...args, ...await currentVoice(args.workerId, requestContext) };
     guild(args.guildId);
     if (!ID.test(args.channelId || '')) throw new PartyError('Provide a valid voice channel ID.');
-    if (!await permitted(args.guildId, args.channelId)) throw new PartyError('Voice destination is unavailable.');
+    if (!await permitted(args.guildId, args.channelId, args.workerId, requestContext)) throw new PartyError('Voice destination is unavailable.');
     const current = worker(args.workerId);
     if (!current.capabilities?.includes(['play-batch', 'queue-list', 'reorder', 'remove-queued-batch'].includes(operation) ? 'scoped-queue-management' : ['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
     const joiningIdle = (operation === 'join' || allowIdle) && !current.status?.inChannel && current.status?.alive !== true;
     if (joiningIdle && !current.capabilities?.includes('scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
-    if (!joiningIdle && (!current.status?.alive || !current.status.inChannel ||
+    const moving = operation === 'join' && !joiningIdle && current.status?.alive && current.status?.inChannel &&
+      (current.status.guildId !== args.guildId || current.status.channelId !== args.channelId);
+    if (moving && (!allowed.has(current.status.guildId))) throw new PartyError('Current voice destination is unavailable.');
+    if (moving && !current.capabilities?.includes('scoped-move')) throw new PartyError('Rebuild this worker before moving it.');
+    if (!moving && !joiningIdle && (!current.status?.alive || !current.status.inChannel ||
         current.status.guildId !== args.guildId || current.status.channelId !== args.channelId)) {
       throw new PartyError('The worker must already be active in the selected voice channel.');
     }
-    if ((operation === 'join' || joiningIdle) && !current.availableChannels?.some(channel => channel.guildId === args.guildId && channel.id === args.channelId)) throw new PartyError('Worker cannot access that voice destination.');
-    const result = await broker.request(operation, {
+    const operatorGuard = voiceGuard ? await voiceGuard(args.workerId, args.guildId, args.channelId, requestContext) : {};
+    if ((operation === 'join' || joiningIdle) && !operatorGuard.operatorUserId && !current.availableChannels?.some(channel => channel.guildId === args.guildId && channel.id === args.channelId)) throw new PartyError('Worker cannot access that voice destination.');
+    const result = await broker.request(moving ? 'move' : operation, {
       ...extra, ...(operation === 'play-batch' ? { deadline: Date.now() + Math.max(1000, (broker.requestTimeoutMs || 60000) - 2000) } : {}), guildId: args.guildId, channelId: args.channelId,
-      expectedVoice: joiningIdle ? { idle: true, guildId: args.guildId, channelId: args.channelId } : { guildId: args.guildId, channelId: args.channelId }, requestedBy: 'mcp'
+      expectedVoice: { ...operatorGuard, ...(joiningIdle ? { idle: true, guildId: args.guildId, channelId: args.channelId } : moving ? { guildId: current.status.guildId, channelId: current.status.channelId } : { guildId: args.guildId, channelId: args.channelId }) }, requestedBy: 'mcp'
     }, args.workerId);
     if (operation === 'queue-list' && result?.ok) {
       if (result.status?.guildId !== args.guildId || result.status?.channelId !== args.channelId) throw new PartyError('Voice destination changed.');
@@ -53,16 +61,16 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
     if (operation === 'reorder' && result?.ok !== true && result?.message === 'Queue changed; refresh and try again.') return { ok: false, error: 'Queue changed; refresh queue-list and try again.' };
     if (operation === 'remove-queued-batch') return { ok: result?.ok === true, results: (result?.results || []).map(item => ({ id: item.id, ok: item.ok === true })) };
     if (operation === 'play-batch') return { ok: result?.ok === true, results: (result?.results || result?.detail?.results || []).map(item => ({ index: item.index, ok: item.ok === true, ...(item.processed === false ? { processed: false } : {}) })) };
-    return { ok: result?.ok === true, ...(result?.detail?.noOp === true ? { noOp: true } : {}),
+    return { ok: result?.ok === true, ...(operation === 'join' && result?.ok ? { guildId: args.guildId, channelId: args.channelId } : {}), ...(result?.detail?.noOp === true ? { noOp: true } : {}),
       ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : operation === 'toggle-music-mode' ? { enabled: result?.musicMode === true } : {}),
       ...(!result?.ok ? { error: 'Worker rejected the operation. Check its active voice destination and configuration.' } : {}) };
   }
   return [
     ...['join', 'pause', 'resume', 'skip', 'stop'].map(operation => tool(operation,
-      operation === 'join' ? 'Join an eligible voice destination only when idle or already there.' :
+      operation === 'join' ? 'Join or switch to an eligible voice destination. Omit guildId/channelId to join the configured operator’s current voice channel.' :
         operation === 'stop' ? 'Stop playback and leave the selected active voice channel.' :
           operation + ' playback on the selected active worker.',
-      { workerId: text, guildId: text, channelId: text }, ['workerId', 'guildId', 'channelId'],
+      { workerId: text, guildId: text, channelId: text }, operation === 'join' ? ['workerId'] : ['workerId', 'guildId', 'channelId'],
       args => activePlayback(args, operation))),
     ...['play', 'queue'].map(command => tool(command,
       command === 'play' ? 'Play exactly one of source or sources (ordered array, max 10), joining an idle worker if needed.' : 'Queue exactly one of source or sources (ordered array, max 10) on an already joined worker.',
@@ -109,7 +117,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
           .map(({ id, name, guildId, guildName }) => ({ id, name, guildId, guildName })) })))
     }), true),
     tool('stream-schedules', 'List scheduled streams for a worker in permitted servers.', { workerId: text }, ['workerId'],
-      async args => ({ schedules: (await filterDestinations(schedules.list(args.workerId), job => job.channelId))
+      async args => ({ schedules: (await filterDestinations(schedules.list(args.workerId).filter(job => job.guildId === scheduleGuildId), job => job.channelId))
         .map(({ id, workerId, guildId, channelId, channelName, startAt, status }) =>
           ({ id, workerId, guildId, channelId, channelName, startAt, status })) }), true),
     tool('schedule-stream', 'Schedule ShareTV shares to interrupt playback at a future ISO timestamp with timezone. Choose an explicit worker and accessible voice destination.', {
@@ -117,6 +125,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
       sources: { type: 'array', items: text, minItems: 1, maxItems: 100 }
     }, ['workerId', 'guildId', 'channelId', 'startAt', 'sources'], async args => {
       guild(args.guildId);
+      if (args.guildId !== scheduleGuildId) throw new Error('Scheduling is limited to the configured home server.');
       if (!await permitted(args.guildId, args.channelId)) throw new Error('Voice destination is unavailable.');
       const current = worker(args.workerId);
       if (!current.capabilities?.includes('scheduled-play')) throw new Error('Worker does not support scheduling.');
@@ -138,6 +147,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], canUseCh
       const job = schedules.list(args.workerId).find(value => value.id === args.scheduleId);
       if (!job) throw new Error('Schedule not found.');
       guild(job.guildId);
+      if (job.guildId !== scheduleGuildId) throw new Error('Scheduling is limited to the configured home server.');
       if (!await permitted(job.guildId, job.channelId)) throw new Error('Voice destination is unavailable.');
       return { schedule: await schedules.cancel(args.workerId, args.scheduleId) };
     }),

@@ -89,7 +89,7 @@ test('join allows idle destination only and playback controls are scoped and exp
     assert.deepEqual(calls.at(-1)[1].expectedVoice, { guildId, channelId });
   }
   current.status.channelId = 'other';
-  await assert.rejects(call('join', args), /already be active/);
+  await assert.rejects(call('join', args), /Rebuild/);
   assert.equal(calls.length, 6);
 });
 
@@ -169,4 +169,27 @@ test('batch queue and queue management remain scoped, compact and paginated', as
   await assert.rejects(call('queue', { sources: Array(11).fill('one') }), /1–10/);
   current.status = { ...status, channelId: '999999999999999999' };
   await assert.rejects(call('queue-list'), /already be active/);
+});
+
+test('join-me moves an active worker to the operator’s channel in another server', async () => {
+  const channelId = '234567890123456789', oldChannel = '345678901234567890';
+  const externalGuild = '456789012345678901';
+  const calls = [];
+  const current = { capabilities: ['scoped-stream-control', 'scoped-move'],
+    status: { alive: true, inChannel: true, guildId, channelId: oldChannel },
+    availableChannels: [{ guildId: externalGuild, id: channelId }] };
+  const tools = createScheduleTools({
+    allowedGuildIds: [guildId, externalGuild], schedules: {},
+    currentVoice: async id => { assert.equal(id, 'one'); return { guildId: externalGuild, channelId }; },
+    broker: { getWorker: () => current, request: async (...args) => { calls.push(args); return { ok: true }; } }
+  });
+  const join = tools.find(tool => tool.name === 'join').handler;
+  assert.deepEqual(await join({ workerId: 'one' }), { ok: true, guildId: externalGuild, channelId });
+  assert.equal(calls[0][0], 'move');
+  assert.deepEqual(calls[0][1].expectedVoice, { guildId, channelId: oldChannel });
+  assert.equal(calls[0][1].guildId, externalGuild);
+  assert.equal(calls[0][1].channelId, channelId);
+  current.availableChannels = [];
+  await assert.rejects(join({ workerId: 'one' }), /cannot access/);
+  assert.equal(calls.length, 1);
 });

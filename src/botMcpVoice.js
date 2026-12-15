@@ -39,14 +39,14 @@ function createVoiceTools({ getClient, partyManager, userId, guildIds = [] }) {
       return { currentChannelId: actor.voice.channelId, channels: [...channels.values()].filter(c => c && [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(c.type) && c.permissionsFor(actor)?.has(P.ViewChannel)).map(c => ({ id: c.id, name: c.name, members: [...guild.voiceStates.cache.values()].filter(s => s.channelId === c.id).map(s => ({ id: s.id, name: s.member?.displayName || s.id, bot: s.member?.user?.bot === true })) })) };
     }
   }, {
-    name: 'bot-command', description: 'Run a supported Discord bot command as the configured operator. Currently supports party-create. Use voice-list, party-split and the stream tools for other actions.',
-    inputSchema: schema({ command: { type: 'string', enum: ['party-create'] }, name: nameOption, private: { type: 'boolean' } }, ['command', 'name']),
+    name: 'bot-command', description: 'Create a party as the configured operator. The operator stays in their current channel by default.',
+    inputSchema: schema({ command: { type: 'string', enum: ['party-create'] }, name: nameOption, private: { type: 'boolean' }, moveCreator: { type: 'boolean' } }, ['command', 'name']),
     annotations: write,
-    async handler({ guildId = guildIds[0], name, private: privateParty = false }) {
+    async handler({ guildId = guildIds[0], name, private: privateParty = false, moveCreator = false }) {
       const { actor } = await context(guildId);
       return partyManager.serialize(async () => {
         requireParties();
-        const channel = await partyManager.create(actor, privateParty, null, cleanName(name));
+        const channel = await partyManager.create(actor, privateParty, null, cleanName(name), { moveCreator });
         return { channelId: channel.id, name: channel.name, private: privateParty };
       });
     }
@@ -85,9 +85,6 @@ function createVoiceTools({ getClient, partyManager, userId, guildIds = [] }) {
         canMove(source, actor, bot);
         const members = [actor, ...[...source.members.values()].filter(m => !m.user.bot && m.id !== actor.id)];
         if (members.length < 2 || members.length > 50) throw new PartyError('A split requires 2–50 people in your current voice channel.');
-        if (partyManager.db.prepare('SELECT id FROM voice_parties WHERE guild_id = ? AND owner_id = ?').get(guildId, actor.id)) {
-          throw new PartyError('You already own a party. Wait for it to be cleaned up before splitting a channel.');
-        }
         const lobby = await partyManager.lobby(guild);
         const parent = partyManager.config.partyCategoryId || lobby.parentId || null;
         const taken = partyManager.occupiedNames(await guild.channels.fetch(), parent);
@@ -100,7 +97,7 @@ function createVoiceTools({ getClient, partyManager, userId, guildIds = [] }) {
         const channels = [];
         const parties = () => channels.map(c => ({ id: c.id, name: c.name, ownerId: actor.id }));
         try {
-          for (const name of cleanNames) channels.push(await partyManager.create(actor, false, null, name, { managedSplit: true }));
+          for (const name of cleanNames) channels.push(await partyManager.create(actor, false, null, name, { moveCreator: false }));
         } catch {
           return { parties: parties(), results: [], error: 'Could not create both parties. Nobody was moved. Empty parties are cleaned up automatically.' };
         }

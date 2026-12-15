@@ -108,6 +108,25 @@ test('public lobby voice event creates a public party and moves its owner', asyn
   assert.equal(manager.db.prepare('SELECT private FROM voice_parties').get().private, 0);
 });
 
+test('one creator can open multiple parties without leaving their current channel', async t => {
+  const fixture = partyFixture();
+  const manager = new PartyManager({ sqlitePath: ':memory:', partyLobbyChannelId: '100' });
+  await manager.start(fixture.client);
+  t.after(() => manager.close());
+  const owner = fixture.member('owner', '500');
+  await manager.create(owner, false, null, 'First', { moveCreator: false });
+  await manager.create(owner, true, null, 'Second', { moveCreator: false });
+  await assert.rejects(manager.create(owner, false, null, 'first', { moveCreator: false }), /already exists/);
+  assert.equal(owner.voice.channelId, '500');
+  assert.deepEqual(fixture.created.map(channel => channel.name), ['First', 'Second']);
+  assert.equal(owner.grants.length, 1);
+  assert.equal(manager.db.prepare('SELECT count(*) AS n FROM voice_parties WHERE owner_id = ? AND created_at > 0').get(owner.id).n, 2);
+  owner.voice.channelId = '100';
+  await manager.handleVoiceStateUpdate({ channelId: '500' }, { channelId: '100', member: owner });
+  assert.equal(fixture.created.length, 3);
+  assert.equal(owner.voice.channelId, fixture.created[2].id);
+});
+
 test('private invite from outside voice grants owner and invitee the private role', async t => {
   const { PermissionFlagsBits: P } = require('discord.js');
   const fixture = partyFixture();

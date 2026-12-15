@@ -106,7 +106,7 @@ class PartyManager {
       }
     });
   }
-  async create(member, privateParty, invitee, explicitName = null, { managedSplit = false } = {}) {
+  async create(member, privateParty, invitee, explicitName = null, { moveCreator = true } = {}) {
     const guild = member.guild;
     const sourceChannelId = member.voice.channelId;
     const lobby = await this.lobby(guild);
@@ -115,16 +115,6 @@ class PartyManager {
     if (parent) {
       const category = await guild.channels.fetch(parent);
       if (!category || category.type !== ChannelType.GuildCategory || category.guildId !== guild.id) throw new PartyError('The party category is unavailable.');
-    }
-    const existing = this.db.prepare('SELECT * FROM voice_parties WHERE guild_id = ? AND owner_id = ?').all(guild.id, member.id);
-    if (existing.length && !managedSplit) {
-      const row = existing[0];
-      if (!explicitName && !privateParty && !row.private && row.channel_id) {
-        const channel = await guild.channels.fetch(row.channel_id);
-        if (channel && member.voice.channelId === sourceChannelId) await member.voice.setChannel(channel);
-        return channel;
-      }
-      throw new PartyError('You already own a party. Join it before managing it.');
     }
     const id = randomUUID();
     const marker = `party-${id}`;
@@ -177,14 +167,14 @@ class PartyManager {
     const lobbyIndex = siblings.findIndex(item => item.id === lobby.id);
     await channel.setPosition(lobbyIndex >= 0 ? lobbyIndex + 1 : 0);
     await channel.setName(name);
-    if (!managedSplit && sourceChannelId && member.voice.channelId === sourceChannelId) {
+    if (moveCreator && sourceChannelId && member.voice.channelId === sourceChannelId) {
       try { await member.voice.setChannel(channel); }
       catch (error) {
         if (!privateParty && !explicitName) throw error;
         console.error('[party] owner move failed', id, error.code || error.message);
       }
     }
-    if (managedSplit || !sourceChannelId) this.db.prepare('UPDATE voice_parties SET created_at = ? WHERE id = ?').run(Date.now(), id);
+    this.db.prepare('UPDATE voice_parties SET created_at = ? WHERE id = ?').run(Date.now(), id);
     return channel;
   }
   async lobby(guild) {

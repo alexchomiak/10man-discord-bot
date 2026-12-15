@@ -42,6 +42,24 @@ class StreamControl {
     switch (operation) {
       case 'ping': return this._result(true, M.PONG);
       case 'list-channels': return this.channelDiscovery.list(payload);
+      case 'operator-voice': {
+        if (!/^\d{17,20}$/.test(payload.userId || '') || !Array.isArray(payload.guildIds) || !payload.guildIds.length) return { ok: false, message: 'Invalid operator scope.' };
+        const dashboardGuilds = new Set(this.config.dashboardServerIds || []);
+        for (const guildId of payload.guildIds) {
+          if (dashboardGuilds.size && !dashboardGuilds.has(guildId)) continue;
+          const guild = this.client?.guilds?.cache?.get(guildId);
+          const state = guild?.voiceStates?.cache?.get(payload.userId);
+          const channelId = state?.channelId;
+          const channel = guild?.channels?.cache?.get(channelId);
+          const member = guild?.members?.cache?.get(payload.userId) || state?.member;
+          const worker = guild?.members?.me || guild?.members?.cache?.get(this.client?.user?.id);
+          if (guild?.available !== false && channelId && canJoinChannel(channel, worker) && canJoinChannel(channel, member)) {
+            return { ok: true, guildId, channelId };
+          }
+        }
+        return { ok: false, message: 'Operator voice channel unavailable.' };
+      }
+
       case 'resolve-channel': {
         const targetGuildId = String(payload.guildId || '');
         const targetChannelId = String(payload.channelId || '');
@@ -128,7 +146,7 @@ class StreamControl {
       }
       case 'move': {
         if (!guildId || !channelId) return this._result(false, M.STREAM_NEED_CHANNEL);
-        const r = await this.streamManager.moveChannel(guildId, channelId);
+        const r = await this.streamManager.moveChannel(guildId, channelId, payload.expectedVoice);
         return this._result(r.ok === true, r.ok ? `Moved to voice channel ${channelId}.` : (r.message || M.STREAM_JOIN_FAILED));
       }
       case 'set-global-name': {
@@ -245,7 +263,7 @@ class StreamControl {
           catch { result = { ok: false }; }
           results.push({ index, ok: result.ok, queued: result.detail?.queued === true,
             ...(!result.ok ? { error: 'Source could not be queued.' } : {}) });
-          if (result.ok) expectedVoice = { guildId, channelId, deadline: payload.deadline };
+          if (result.ok) expectedVoice = { ...expectedVoice, idle: false, guildId, channelId, deadline: payload.deadline };
         }
         return this._result(results.length === payload.sources.length && results.every(result => result.ok), 'Batch processed.', { results });
       }

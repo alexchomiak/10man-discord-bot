@@ -101,7 +101,8 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   }
   catch (error) {
     mcpConfigurationFailed = true;
-    const allowedSettings = new Set(['MCP_ENABLED', 'MCP_RESOURCE_URL', 'MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_USER_ID',
+    const allowedSettings = new Set(['MCP_ENABLED', 'MCP_RESOURCE_URL', 'MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_GUILD_IDS',
+      'MCP_DISCORD_USER_ID', 'STREAM_DASHBOARD_SERVER_IDS',
       'MCP_OAUTH_ISSUER', 'MCP_OAUTH_INTROSPECTION_URL', 'MCP_OAUTH_CLIENT_ID',
       'MCP_OAUTH_CLIENT_SECRET', 'MCP_OAUTH_SUBJECT', 'MCP_OAUTH_SCOPE']);
     const names = value => Array.isArray(value) ? value.filter(key => allowedSettings.has(key)).join(',') : '';
