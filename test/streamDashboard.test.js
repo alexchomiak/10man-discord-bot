@@ -61,6 +61,44 @@ test('YouTube search uses extractor thumbnails without accepting external image 
   assert.equal(results[1].thumbnail, 'https://i.ytimg.com/vi/lmnopqrstuv/hqdefault.jpg');
 });
 
+test('Jellyfin dashboard browsing and queueing respect the player link setting and voice destination', async t => {
+  const seasonId = 'a'.repeat(32);
+  const worker = { id: 'one', connectedAt: 1, capabilities: ['queue-jellyfin'],
+    status: { guildId, channelId, alive: true, inChannel: true } };
+  const calls = [];
+  const broker = {
+    defaultWorkerId: 'one', listWorkers: () => [worker],
+    getWorker: id => id === 'one' ? worker : null,
+    getWorkerByAccessCode: code => code === 'abcdef' ? worker : null,
+    request: async (...args) => { calls.push(args); return { ok: true, detail: { count: 13 } }; }
+  };
+  const dashboard = createStreamDashboard({ broker, password: 'password', randomCodes: true, host: '127.0.0.1', port: 0, log: () => {},
+    jellyfinPublic: false, jellyfin: { enabled: true, seasons: async () => [{ id: seasonId, title: 'Season 1', type: 'Season' }] }
+  });
+  dashboard.listen();
+  await once(dashboard.server, 'listening');
+  t.after(() => dashboard.close());
+  const base = `http://127.0.0.1:${dashboard.server.address().port}`;
+  const publicPath = '/api/public/abcdef';
+  const adminPath = '/api/workers/one';
+  const headers = { Authorization: 'Bearer password', 'Content-Type': 'application/json' };
+  const browse = `/jellyfin?seriesId=${seasonId}`;
+  assert.equal((await fetch(base + adminPath + browse)).status, 401);
+  assert.equal((await fetch(base + publicPath + browse)).status, 404);
+  const found = await fetch(base + adminPath + browse, { headers });
+  assert.deepEqual(await found.json(), { items: [{ id: seasonId, title: 'Season 1', type: 'Season' }] });
+  const queue = (pathname, destination) => fetch(base + pathname + '/actions', { method: 'POST', headers,
+    body: JSON.stringify({ operation: 'queue-jellyfin', itemId: seasonId, guildId, channelId: destination })
+  });
+  assert.equal((await queue(publicPath, channelId)).status, 403);
+  assert.equal((await queue(adminPath, externalChannelId)).status, 409);
+  assert.equal((await queue(adminPath, channelId)).status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'queue-jellyfin');
+  assert.equal(calls[0][1].itemId, seasonId);
+  assert.deepEqual(calls[0][1].expectedVoice, { guildId, channelId });
+});
+
 test('dashboard authenticates reads and commands, routes moves/reorders, and falls back to nickname', async t => {
   const staticDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stream-dashboard-test-'));
   await fs.writeFile(path.join(staticDir, 'index.html'), '<!doctype html><head></head><body>Player</body>');

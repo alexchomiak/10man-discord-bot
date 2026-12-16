@@ -1,8 +1,9 @@
 'use strict';
 const { getShareTvScheduleHint } = require('./streambot/sources');
 const { PartyError } = require('./partyManager');
+const { isJellyfinId } = require('./jellyfinCatalog');
 const ID = /^\d{17,20}$/;
-function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds?.[0], listWorkerChannels, canUseChannel, currentVoice, voiceGuard, lobbyId, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
+function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds?.[0], listWorkerChannels, canUseChannel, currentVoice, voiceGuard, lobbyId, jellyfin, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
   const allowed = new Set(allowedGuildIds || []);
   const inScope = id => allowedGuildIds === null || allowed.has(id);
   const guild = id => { if (!ID.test(id || '') || !inScope(id)) throw new Error('Server is outside MCP access.'); };
@@ -34,7 +35,10 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
     if (!ID.test(args.channelId || '')) throw new PartyError('Provide a valid voice channel ID.');
     if (!await permitted(args.guildId, args.channelId, args.workerId, requestContext)) throw new PartyError('Voice destination is unavailable.');
     const current = worker(args.workerId);
-    if (!current.capabilities?.includes(['play-batch', 'queue-list', 'reorder', 'remove-queued-batch'].includes(operation) ? 'scoped-queue-management' : ['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
+    const capability = operation === 'queue-jellyfin' ? operation
+      : ['play-batch', 'queue-list', 'reorder', 'remove-queued-batch'].includes(operation) ? 'scoped-queue-management'
+        : ['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control';
+    if (!current.capabilities?.includes(capability)) throw new PartyError(operation === 'queue-jellyfin' ? 'Jellyfin is unavailable on this worker.' : 'Rebuild this worker before using MCP playback controls.');
     const joiningIdle = (operation === 'join' || allowIdle) && !current.status?.inChannel && current.status?.alive !== true;
     if (joiningIdle && !current.capabilities?.includes('scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
     const moving = operation === 'join' && !joiningIdle && current.status?.alive && current.status?.inChannel &&
@@ -49,7 +53,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
     const operatorGuard = voiceGuard ? await voiceGuard(args.workerId, args.guildId, args.channelId, requestContext) : {};
     if ((operation === 'join' || joiningIdle) && !operatorGuard.operatorUserId && !current.availableChannels?.some(channel => channel.guildId === args.guildId && channel.id === args.channelId)) throw new PartyError('Worker cannot access that voice destination.');
     const result = await broker.request(moving ? 'move' : operation, {
-      ...extra, ...(operation === 'play-batch' ? { deadline: Date.now() + Math.max(1000, (broker.requestTimeoutMs || 60000) - 2000) } : {}), guildId: args.guildId, channelId: args.channelId,
+      ...extra, ...(['play-batch', 'queue-jellyfin'].includes(operation) ? { deadline: Date.now() + Math.max(1000, (broker.requestTimeoutMs || 60000) - 2000) } : {}), guildId: args.guildId, channelId: args.channelId,
       expectedVoice: { ...operatorGuard, ...(joiningIdle ? { idle: true, guildId: args.guildId, channelId: args.channelId } : moving ? { guildId: current.status.guildId, channelId: current.status.channelId } : { guildId: args.guildId, channelId: args.channelId }) }, requestedBy: 'mcp'
     }, args.workerId);
     if (operation === 'queue-list' && result?.ok) {
@@ -64,10 +68,19 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
     if (operation === 'reorder' && result?.ok !== true && result?.message === 'Queue changed; refresh and try again.') return { ok: false, error: 'Queue changed; refresh queue-list and try again.' };
     if (operation === 'remove-queued-batch') return { ok: result?.ok === true, results: (result?.results || []).map(item => ({ id: item.id, ok: item.ok === true })) };
     if (operation === 'play-batch') return { ok: result?.ok === true, results: (result?.results || result?.detail?.results || []).map(item => ({ index: item.index, ok: item.ok === true, ...(item.processed === false ? { processed: false } : {}) })) };
+    if (operation === 'queue-jellyfin' && result?.ok) return { ok: true, count: result.detail?.count ?? 1 };
+    if (operation === 'queue-jellyfin') return { ok: false, error: result?.detail?.reason === 'queue-limit'
+      ? 'This selection exceeds the worker’s remaining queue capacity.' : 'Jellyfin queueing failed. Check the item, voice destination, and remaining queue capacity.' };
     return { ok: result?.ok === true, ...(operation === 'join' && result?.ok ? { guildId: args.guildId, channelId: args.channelId } : {}), ...(result?.detail?.noOp === true ? { noOp: true } : {}),
       ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : operation === 'toggle-music-mode' ? { enabled: result?.musicMode === true } : {}),
       ...(!result?.ok ? { error: 'Worker rejected the operation. Check its active voice destination and configuration.' } : {}) };
   }
+  async function readJellyfin(method, value) {
+    if (!jellyfin?.enabled) throw new PartyError('Jellyfin browsing is unavailable.');
+    try { return await jellyfin[method](value); }
+    catch { throw new PartyError('Jellyfin could not return the requested items.'); }
+  }
+  const jellyfinId = { type: 'string', minLength: 32, maxLength: 36 };
   return [
     ...['join', 'pause', 'resume', 'skip', 'stop'].map(operation => tool(operation,
       operation === 'join' ? 'Join or switch to an eligible voice destination. Omit guildId/channelId to join the configured operator’s current voice channel, or provide targetUserId to join a friend by exact Discord user ID.' :
@@ -106,6 +119,46 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
       if (typeof args.enabled !== 'boolean') throw new PartyError('Enabled must be a boolean.');
       return activePlayback(args, 'toggle-music-mode', { enabled: args.enabled });
     }),
+    tool('jellyfin-search', 'Find Jellyfin movies, TV series, or episodes by query, list seasons by seriesId, or list episodes by seasonId.', {
+      query: { type: 'string', minLength: 2, maxLength: 120 }, seriesId: jellyfinId, seasonId: jellyfinId
+    }, [], async args => {
+      const keys = ['query', 'seriesId', 'seasonId'].filter(key => args[key] !== undefined);
+      const [key] = keys;
+      const value = args[key]?.trim();
+      if (keys.length !== 1 || (key === 'query' ? value.length < 2 : !isJellyfinId(value))) {
+        throw new PartyError('Provide exactly one Jellyfin search query, series ID, or season ID.');
+      }
+      return { items: await readJellyfin(key === 'query' ? 'search' : key === 'seriesId' ? 'seasons' : 'episodes', value) };
+    }, true),
+    tool('queue-jellyfin', 'Queue a Jellyfin movie, episode, or whole season on a joined worker. Use itemId, or an exact movie title or series title plus seasonNumber.', {
+      workerId: text, guildId: text, channelId: text, itemId: jellyfinId,
+      title: { type: 'string', minLength: 2, maxLength: 120 }, seasonNumber: { type: 'string', pattern: '^\\d{1,4}$' }
+    }, ['workerId'], async args => {
+      if (!jellyfin?.enabled) throw new PartyError('Jellyfin browsing is unavailable.');
+      if ((args.itemId === undefined) === (args.title === undefined) || (args.itemId && (args.seasonNumber !== undefined || !isJellyfinId(args.itemId)))) {
+        throw new PartyError('Provide a Jellyfin item ID, or an exact title with a season number for a series.');
+      }
+      const current = worker(args.workerId);
+      if (!current.capabilities?.includes('queue-jellyfin')) throw new PartyError('Jellyfin is unavailable on this worker.');
+      if (!args.guildId && !args.channelId && current.status?.inChannel) {
+        args = { ...args, guildId: current.status.guildId, channelId: current.status.channelId };
+      }
+      let itemId = args.itemId;
+      if (!itemId) {
+        const title = args.title.trim();
+        if (title.length < 2) throw new PartyError('Enter a Jellyfin title.');
+        const type = args.seasonNumber === undefined ? 'Movie' : 'Series';
+        const matching = (await readJellyfin('search', title)).filter(item => item.type === type && item.title.toLowerCase() === title.toLowerCase());
+        if (matching.length !== 1) throw new PartyError('Jellyfin did not return a unique exact title. Search the library and use the item ID.');
+        if (type === 'Movie') itemId = matching[0].id;
+        else {
+          const seasons = (await readJellyfin('seasons', matching[0].id)).filter(item => item.seasonNumber === Number(args.seasonNumber));
+          if (seasons.length !== 1) throw new PartyError('Jellyfin did not return a unique matching season. Browse the series and use the season ID.');
+          itemId = seasons[0].id;
+        }
+      }
+      return activePlayback(args, 'queue-jellyfin', { itemId });
+    }),
     tool('stream-workers', 'List streaming workers and permitted voice destinations. Optional refresh reloads worker discovery.', { workerId: text, refresh: { type: 'boolean' } }, [], async (args = {}) => ({
       workers: await Promise.all((args.workerId ? [worker(args.workerId)] : broker.listWorkers()).map(async value => {
         const requestContext = {};
@@ -121,6 +174,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
           supportsPlaybackControl: value.capabilities?.includes('scoped-playback') === true,
           supportsStreamControl: value.capabilities?.includes('scoped-stream-control') === true,
           supportsQueueManagement: value.capabilities?.includes('scoped-queue-management') === true,
+          supportsJellyfin: jellyfin?.enabled === true && value.capabilities?.includes('queue-jellyfin') === true,
           currentChannel: value.status?.inChannel && await permitted(value.status.guildId, value.status.channelId, value.id, requestContext)
             ? { guildId: value.status.guildId, channelId: value.status.channelId } : null,
           channels };

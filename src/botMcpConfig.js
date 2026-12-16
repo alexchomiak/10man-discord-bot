@@ -2,10 +2,13 @@
 
 const { createBotMcp, createOAuthIntrospectionAuthenticator } = require('./botMcp');
 const { createVoiceTools } = require('./botMcpVoice');
+const { createAdminTools } = require('./botMcpAdmin');
+const { createNicknameTool } = require('./botMcpNickname');
 const { createScheduleTools } = require('./botMcpSchedules');
 const { createControlTool } = require('./botMcpControl');
 const { PermissionFlagsBits } = require('discord.js');
 const { PartyError } = require('./partyManager');
+const { createJellyfinCatalog } = require('./jellyfinCatalog');
 
 function httpsUrl(value) {
   const url = new URL(value);
@@ -39,7 +42,8 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     } catch { invalidSettings.push(key); }
   }
   const extraGuildIds = [...new Set([env.STREAM_DASHBOARD_SERVER_IDS, env.MCP_DISCORD_GUILD_IDS].filter(Boolean).flatMap(value => value.split(',').map(id => id.trim()).filter(Boolean)))];
-  for (const key of ['MCP_DISCORD_GUILD_IDS', 'STREAM_DASHBOARD_SERVER_IDS']) {
+  const adminGuildIds = (env.MCP_DISCORD_ADMIN_GUILD_IDS || '').split(',').map(id => id.trim()).filter(Boolean);
+  for (const key of ['MCP_DISCORD_GUILD_IDS', 'MCP_DISCORD_ADMIN_GUILD_IDS', 'STREAM_DASHBOARD_SERVER_IDS']) {
     if (env[key] && env[key].split(',').some(id => id.trim() && !/^\d{17,20}$/.test(id.trim()))) invalidSettings.push(key);
   }
   const scope = env.MCP_OAUTH_SCOPE || 'bot:control';
@@ -52,6 +56,7 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
   }
   const guildId = env.MCP_DISCORD_GUILD_ID;
   const userId = env.MCP_DISCORD_USER_ID;
+  const discordAdmin = { getClient, broker, userId, guildId, guildIds: [...new Set([guildId, ...adminGuildIds])] };
   const guildIds = [...new Set([guildId, ...extraGuildIds])];
   const streamingGuildIds = extraGuildIds.length ? guildIds : null;
   async function workerChannels(workerId, requestContext = {}, refresh = false) {
@@ -128,6 +133,8 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     authenticate, resourceUrl: resourceUrl.href, authorizationServers: [env.MCP_OAUTH_ISSUER], scope,
     tools: [createControlTool([
       ...createVoiceTools({ getClient, partyManager, guildIds: [guildId], userId }),
+      ...createAdminTools(discordAdmin),
+      createNicknameTool(discordAdmin),
       ...createScheduleTools({ broker, schedules, allowedGuildIds: streamingGuildIds, scheduleGuildId: guildId, listWorkerChannels: workerChannels, currentVoice, voiceGuard: async (workerId, selectedGuildId, channelId, requestContext) => {
         const channels = await workerChannels(workerId, requestContext);
         if (channels) {
@@ -139,6 +146,8 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
         return { operatorUserId: userId, operatorGuildId: selectedGuildId, operatorChannelId: channelId };
       },
         canUseChannel, lobbyId: partyManager.config.partyLobbyChannelId,
+        jellyfin: createJellyfinCatalog({ baseUrl: env.JELLYFIN_BASE_URL || '', apiKey: env.JELLYFIN_API_KEY || '',
+          userId: env.JELLYFIN_USER_ID || '', ...(fetchImpl ? { fetchImpl } : {}) }),
         shareTvBase: env.SHARETV_BASE, shareTvApiKey: env.SHARETV_API_KEY,
         shareTvCatalogPath: env.SHARETV_MCP_CATALOG_PATH })
     ])]

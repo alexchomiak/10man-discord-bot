@@ -1,13 +1,15 @@
 'use strict';
 
-const { resolveSource } = require('./sources');
+const { resolveSource, jellyfinResolved } = require('./sources');
+const { createJellyfinCatalog, isJellyfinId } = require('../jellyfinCatalog');
 const { WorkerChannelDiscovery, canJoinChannel } = require('../workerChannels');
 const { M } = require('./messages');
 
 class StreamControl {
-  constructor({ streamManager, config, client, sourceResolver = resolveSource }) {
+  constructor({ streamManager, config, client, sourceResolver = resolveSource, jellyfinCatalog = createJellyfinCatalog() }) {
     this.streamManager = streamManager;
     this.resolveSource = sourceResolver;
+    this.jellyfinCatalog = jellyfinCatalog;
     this.config = config || {};
     this.client = client;
     this.channelDiscovery = new WorkerChannelDiscovery(client, this.config);
@@ -316,6 +318,27 @@ class StreamControl {
           if (result.ok) expectedVoice = { ...expectedVoice, idle: false, guildId, channelId, deadline: payload.deadline };
         }
         return this._result(results.length === payload.sources.length && results.every(result => result.ok), 'Batch processed.', { results });
+      }
+      case 'queue-jellyfin': {
+        if (!this.jellyfinCatalog.enabled) return this._result(false, 'Jellyfin is not configured on this worker.');
+        if (!isJellyfinId(payload.itemId) ||
+            !guildId || !channelId || !payload.expectedVoice ||
+            (payload.deadline !== undefined && !Number.isFinite(payload.deadline))) return this._result(false, 'Invalid Jellyfin queue request.');
+        const expectedVoice = { ...payload.expectedVoice,
+          ...(payload.deadline !== undefined ? { deadline: payload.deadline } : {}) };
+        if (expectedVoice.guildId !== guildId || expectedVoice.channelId !== channelId ||
+            !this.streamManager._matchesExpectedVoice(expectedVoice)) return this._result(false, 'Voice destination changed.');
+        try {
+          const item = await this.jellyfinCatalog.item(payload.itemId);
+          const items = item.type === 'Season' ? await this.jellyfinCatalog.episodes(item.id, item) : [item];
+          if (!items.length || items.some(entry => !['Movie', 'Episode'].includes(entry.type))) return this._result(false, 'Jellyfin item has no playable movies or episodes.');
+          const entries = items.map(entry => ({ sourceInput: `jellyfin:${entry.id}`, sourceKind: 'jellyfin',
+            title: entry.title, totalDurationSec: entry.durationSec }));
+          const first = jellyfinResolved(items[0], this.jellyfinCatalog);
+          const r = await this.streamManager.startPlaylist({ guildId, channelId, entries, firstResolved: first, expectedVoice });
+          return this._result(r.ok === true, r.ok ? `Queued ${r.count} Jellyfin item${r.count === 1 ? '' : 's'}.` : r.message,
+            { detail: this._detail(r, ['count', 'queued', 'chained', 'gaps', 'reason']) });
+        } catch { return this._result(false, 'Jellyfin item could not be queued.'); }
       }
       case 'play': {
         if (!guildId || !channelId) return this._result(false, M.STREAM_NEED_CHANNEL);

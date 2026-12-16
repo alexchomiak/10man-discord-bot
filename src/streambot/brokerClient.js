@@ -104,7 +104,7 @@ class StreamBrokerClient {
         accessCode: this.streamManager?.config?.dashboardAccessCode,
         userId: this.streamManager?.client?.user?.id || null,
         profile: ownProfile(this.streamManager?.client?.user, this.streamManager),
-        capabilities: CAPABILITIES,
+        capabilities: this.control?.jellyfinCatalog?.enabled ? [...CAPABILITIES, 'queue-jellyfin'] : CAPABILITIES,
         status: this.streamManager.status(), videoQuality: this.streamManager.videoQuality?.(), queueLimit: this.streamManager.queueLimit, queueGapSeconds: this.streamManager.queueGapSeconds,
       contentAwareImagePreview: this.streamManager.contentAwareImagePreview === true,
         contentSnapshotPreview: this.streamManager.contentSnapshotPreview === true,

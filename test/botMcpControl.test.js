@@ -23,3 +23,15 @@ test('single Discord control routes commands and enforces each operation schema'
   await assert.rejects(tool.handler({ command: 'unknown' }), /Unknown/);
   assert.equal(calls.length, 2);
 });
+
+test('Discord control validates bounded numeric admin fields', async () => {
+  const tool = createControlTool([{
+    name: 'create-role',
+    inputSchema: { type: 'object', properties: { color: { type: 'integer', minimum: 0, maximum: 16777215 } } },
+    handler: args => args.color
+  }]);
+  assert.equal(await tool.handler({ command: 'create-role', arguments: { color: 16777215 } }), 16777215);
+  for (const color of [-1, 16777216, 1.5, '255']) {
+    await assert.rejects(tool.handler({ command: 'create-role', arguments: { color } }), /Invalid arguments/);
+  }
+});

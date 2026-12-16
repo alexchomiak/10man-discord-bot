@@ -423,7 +423,7 @@ function PublicArtwork({ item, queue = false }) {
   </div>;
 }
 
-function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, onModal, busy, refreshChannels, expanded = false, publicView = false }) {
+function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, browseJellyfin, onModal, busy, refreshChannels, expanded = false, publicView = false }) {
   const status = worker.status;
   const musicMode = worker.musicMode === true || status?.musicMode === true;
   const queue = status?.queue || [];
@@ -457,6 +457,7 @@ function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, 
   const [previewIds, setPreviewIds] = useState(null);
   const [seeking, setSeeking] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [jellyfinOpen, setJellyfinOpen] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [modeTarget, setModeTarget] = useState(null);
   const [descriptionOpen, setDescriptionOpen] = useState(false);
@@ -495,6 +496,11 @@ function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, 
       ? { guildId: status.guildId, channelId: status.channelId }
       : destination();
     return send('play', { ...where, source: value });
+  };
+  const queueJellyfin = itemId => {
+    const where = publicView ? {} : status?.guildId && status?.channelId
+      ? { guildId: status.guildId, channelId: status.channelId } : destination();
+    return send('queue-jellyfin', { ...where, itemId });
   };
   const play = async event => {
     event.preventDefault();
@@ -625,6 +631,7 @@ function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, 
       <label htmlFor={`source-${worker.id}`}>ADD TO QUEUE</label>
       <div className="input-row"><input id={`source-${worker.id}`} value={source} onChange={event => setSource(event.target.value)} placeholder={musicMode ? 'Paste a music URL' : 'Paste a video URL or ShareTV slug'} disabled={!canAdd} /><button className="add-button" disabled={!canAdd || !source.trim()} title="Play or queue"><Icon name="plus" /></button></div>
       {expanded && <button type="button" className="youtube-search-trigger" disabled={!canAdd} onClick={() => setSearchOpen(true)}><Icon name="search" size={17} /> Search YouTube</button>}
+      {expanded && worker.jellyfinEnabled && <button type="button" className="youtube-search-trigger jellyfin-search-trigger" disabled={!canAdd} onClick={() => setJellyfinOpen(true)}><Icon name="search" size={17} /> Browse Jellyfin</button>}
       {publicView && !status?.inVoiceChannel && <p className="public-hint">Ask the stream owner to join a voice channel before adding media.</p>}
     </form>
     {!publicView && <div className="channel-controls">
@@ -634,6 +641,8 @@ function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, 
     </div>}
     {searchOpen && createPortal(<YoutubeSearchModal workerName={worker.profile?.displayName || worker.id}
       close={() => setSearchOpen(false)} search={(query, page) => searchYoutube(worker.id, query, page)} add={playSource} />, document.body)}
+    {jellyfinOpen && createPortal(<JellyfinBrowser workerName={worker.profile?.displayName || worker.id}
+      close={() => setJellyfinOpen(false)} browse={params => browseJellyfin(worker.id, params)} add={queueJellyfin} />, document.body)}
     {modeTarget !== null && createPortal(<ModeSwitchModal target={modeTarget} current={musicMode} busy={busy} available={worker.online}
       close={() => setModeTarget(null)} confirm={() => send('toggle-music-mode', { enabled: modeTarget })} />, document.body)}
     {clearOpen && createPortal(<ClearQueueModal count={realQueue.length} close={() => setClearOpen(false)}
@@ -795,6 +804,74 @@ function YoutubeSearchModal({ workerName, close, search, add }) {
   </div>;
 }
 
+function JellyfinBrowser({ workerName, close, browse, add }) {
+  const [query, setQuery] = useState('');
+  const [items, setItems] = useState(null);
+  const [path, setPath] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [adding, setAdding] = useState(null);
+  const [added, setAdded] = useState([]);
+  const [error, setError] = useState('');
+  const dialog = useRef(null);
+  const request = useRef(0);
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = event => {
+      if (event.key === 'Escape') { event.preventDefault(); close(); }
+      if (event.key !== 'Tab') return;
+      const controls = [...dialog.current.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
+      const first = controls[0], last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => { request.current++; document.body.style.overflow = previousOverflow; document.removeEventListener('keydown', onKey); previousFocus?.focus(); };
+  }, []);
+  const load = async (params, nextPath) => {
+    const id = ++request.current;
+    setLoading(true); setError(''); setItems(null); setPath(nextPath);
+    try {
+      const response = await browse(params);
+      if (request.current === id) setItems(response.items || []);
+    } catch (failure) { if (request.current === id) setError(failure.message || 'Could not load the Jellyfin library.'); }
+    finally { if (request.current === id) setLoading(false); }
+  };
+  const search = event => { event.preventDefault(); if (query.trim()) void load({ q: query.trim() }, []); };
+  const open = item => {
+    const key = item.type.toLowerCase() === 'series' ? 'seriesId' : 'seasonId';
+    void load({ [key]: item.id }, [...path, { title: item.title, params: { [key]: item.id } }]);
+  };
+  const queue = async item => {
+    if (adding) return;
+    setAdding(item.id); setError('');
+    try {
+      if (await add(item.id)) setAdded(previous => [...previous, item.id]);
+      else setError('Could not add this item. Please try again.');
+    } catch (failure) { setError(failure.message || 'Could not add this item.'); }
+    finally { setAdding(null); }
+  };
+  return <div className="modal-backdrop search-backdrop" onMouseDown={close}>
+    <section ref={dialog} className="modal youtube-search-modal jellyfin-modal" role="dialog" aria-modal="true" aria-labelledby="jellyfin-title" onMouseDown={event => event.stopPropagation()}>
+      <div className="search-modal-header"><div><div className="eyebrow">ADD TO {workerName.toUpperCase()}</div><h2 id="jellyfin-title">Jellyfin library</h2></div><button type="button" className="search-close" aria-label="Close Jellyfin library" onClick={close}>×</button></div>
+      <form className="youtube-search-form" onSubmit={search}><input autoFocus aria-label="Search Jellyfin" value={query} maxLength="120" onChange={event => setQuery(event.target.value)} placeholder="Search movies or series" /><button className="primary-button" type="submit" disabled={loading || !query.trim()}>Search</button></form>
+      {path.length > 0 && <nav className="jellyfin-breadcrumbs" aria-label="Library location"><button type="button" className="text-button" disabled={loading} onClick={() => void load({ q: query.trim() }, [])}>Search results</button>{path.map((part, index) => <React.Fragment key={index}><span aria-hidden="true">/</span><button type="button" className="text-button" disabled={loading || index === path.length - 1} aria-current={index === path.length - 1 ? 'page' : undefined} onClick={() => void load(part.params, path.slice(0, index + 1))}>{part.title}</button></React.Fragment>)}</nav>}
+      <div className="search-results" aria-live="polite" aria-busy={loading}>
+        {error && <p className="search-state error-note" role="alert">{error}</p>}
+        {loading && <p className="search-state">Loading library…</p>}
+        {!loading && items === null && !error && <p className="search-state">Search your library to find movies and series.</p>}
+        {items?.length === 0 && <p className="search-state">No items found. Try another search.</p>}
+        {items?.map(item => {
+          const type = item.type.toLowerCase();
+          const navigable = type === 'series' || type === 'season';
+          return <div className="search-result jellyfin-result" key={item.id}><div className="search-result-copy"><strong>{item.title}</strong><small>{[item.seriesTitle, type === 'episode' && `S${item.seasonNumber ?? '?'} · E${item.episodeNumber ?? '?'}`, item.year, item.durationSec && fmt(item.durationSec), item.type].filter(Boolean).join(' · ')}</small></div><div className="jellyfin-item-actions">{navigable && <button type="button" className="secondary-button" disabled={loading || !!adding} onClick={() => open(item)}>{type === 'series' ? 'View seasons' : 'View episodes'}</button>}{type !== 'series' && <button type="button" className="secondary-button" disabled={!!adding || added.includes(item.id)} onClick={() => void queue(item)}>{added.includes(item.id) ? 'Added' : adding === item.id ? 'Adding…' : type === 'season' ? 'Queue season' : 'Add to queue'}</button>}</div></div>;
+        })}
+      </div>
+    </section>
+  </div>;
+}
+
 function Modal({ modal, close, action, guildId }) {
   const [name, setName] = useState(modal.worker.profile?.displayName || '');
   const [manualGuild, setManualGuild] = useState(modal.worker.status?.guildId || guildId || '');
@@ -847,6 +924,7 @@ function PublicWorkerPage() {
     } finally { setBusy(false); }
   };
   const searchYoutube = async (_workerId, query, page = 1) => api(null, `/api/public/${publicId}/search?q=${encodeURIComponent(query)}&page=${page}`);
+  const browseJellyfin = (_workerId, params) => api(null, `/api/public/${publicId}/jellyfin?${new URLSearchParams(params)}`);
   const current = worker?.status?.current;
   const auroraItem = current?.isFiller
     ? worker?.status?.transition?.kind === 'up-next' && !worker?.musicMode && !worker?.status?.musicMode
@@ -859,7 +937,7 @@ function PublicWorkerPage() {
       <div className="topbar"><div className="topbar-identity"><span className="public-brand-mark" aria-hidden="true">▶</span><span className="public-wordmark" title={brandTitle}>{brandTitle}<span> / stream</span></span></div><span className="public-room-label">Shared player</span></div>
       <div className="detail-view">
         {expired ? <div className="empty-fleet">This player is unavailable. The worker must be active in a server voice channel.</div>
-          : worker ? <WorkerCard worker={worker} guildId="" guilds={[]} channels={[]} action={action} searchYoutube={searchYoutube}
+          : worker ? <WorkerCard worker={worker} guildId="" guilds={[]} channels={[]} action={action} searchYoutube={searchYoutube} browseJellyfin={browseJellyfin}
               onModal={() => {}} busy={busy} expanded publicView />
             : <div className="empty-fleet">Connecting to the stream worker…</div>}
       </div>
@@ -918,6 +996,7 @@ function AdminApp() {
     } catch (failure) { toast.error(failure.message); return null; }
     finally { setBusy(previous => ({ ...previous, [workerId]: false })); }
   };
+  const browseJellyfin = (workerId, params) => api(answer, `/api/workers/${encodeURIComponent(workerId)}/jellyfin?${new URLSearchParams(params)}`);
   const searchYoutube = async (workerId, query, page = 1) => api(answer, `/api/workers/${encodeURIComponent(workerId)}/search?q=${encodeURIComponent(query)}&page=${page}`);
   const scheduleRequest = async (route, options = {}, quiet = false) => {
     if (!route) { toast.error(options.error); return null; }
@@ -946,14 +1025,14 @@ function AdminApp() {
           <div className="guild-picker"><label htmlFor="guild-select">SERVER</label><select id="guild-select" value={guildId} onChange={event => setGuildId(event.target.value)}><option value="">Select a server</option>{state?.guilds?.map(guild => <option key={guild.id} value={guild.id}>{guild.name}</option>)}</select></div>
         </section>
         {!state ? <div className="empty-fleet">Connecting to stream workers…</div>
-          : selectedWorker ? <WorkerCard key={selectedWorker.id} worker={selectedWorker} guildId={guildId} guilds={state.guilds} channels={channelsFor(selectedWorker)} action={action} searchYoutube={searchYoutube} onModal={setModal} busy={busy[selectedWorker.id]} refreshChannels={() => loadWorkerChannels(selectedWorker.id)} expanded />
+          : selectedWorker ? <WorkerCard key={selectedWorker.id} worker={selectedWorker} guildId={guildId} guilds={state.guilds} channels={channelsFor(selectedWorker)} action={action} searchYoutube={searchYoutube} browseJellyfin={browseJellyfin} onModal={setModal} busy={busy[selectedWorker.id]} refreshChannels={() => loadWorkerChannels(selectedWorker.id)} expanded />
             : <div className="empty-fleet">Worker “{selectedWorkerId}” is not configured. <a href="#/">View all workers</a></div>}
       </div> : <>
         <section className="page-heading"><div><div className="eyebrow highlight">LIVE OPERATIONS</div><h1>Stream Deck<span className="heading-period">.</span></h1><p>Manage your Discord stream workers and playback queues.</p></div>
           <div className="guild-picker"><label htmlFor="guild-select">SERVER</label><select id="guild-select" value={guildId} onChange={event => setGuildId(event.target.value)}><option value="">Select a server</option>{state?.guilds?.map(guild => <option key={guild.id} value={guild.id}>{guild.name}</option>)}</select></div>
         </section>
         <div className="overview"><div><span className="overview-number">{workers.length}</span><span className="overview-label">WORKERS</span></div><div><span className="overview-number">{workers.filter(worker => worker.online).length}</span><span className="overview-label">ONLINE</span></div><div><span className="overview-number">{workers.filter(worker => worker.status?.current && !worker.status.current.isFiller).length}</span><span className="overview-label">ON AIR</span></div><div className="overview-note"><span className="pulse" /> Auto-refreshing every 5 seconds</div></div>
-        <div className="cards-grid">{workers.map(worker => <div key={worker.id}><WorkerCard worker={worker} guildId={guildId} guilds={state.guilds} channels={channelsFor(worker)} action={action} searchYoutube={searchYoutube} onModal={setModal} busy={busy[worker.id]} refreshChannels={() => loadWorkerChannels(worker.id)} /></div>)}</div>
+        <div className="cards-grid">{workers.map(worker => <div key={worker.id}><WorkerCard worker={worker} guildId={guildId} guilds={state.guilds} channels={channelsFor(worker)} action={action} searchYoutube={searchYoutube} browseJellyfin={browseJellyfin} onModal={setModal} busy={busy[worker.id]} refreshChannels={() => loadWorkerChannels(worker.id)} /></div>)}</div>
         {!workers.length && <div className="empty-fleet">No stream workers configured or connected.</div>}
       </>}
       <footer>{brandTitle} STREAM DECK <span>·</span> Persistent Go Live control</footer>

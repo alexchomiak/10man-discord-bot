@@ -18,6 +18,8 @@ function matchesSchema(value, schema) {
       return typeof value === 'string' && value.length >= (schema.minLength ?? 0) &&
         value.length <= (schema.maxLength ?? Infinity) && (!schema.pattern || new RegExp(schema.pattern).test(value));
     case 'boolean': return typeof value === 'boolean';
+    case 'integer':
+      return Number.isSafeInteger(value) && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity);
     default: return false;
   }
 }

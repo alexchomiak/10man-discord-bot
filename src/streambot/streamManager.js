@@ -1292,7 +1292,7 @@ class StreamManager {
             // Playlist entries keep page URLs in the queue. Resolve the signed
             // media URL only when playback reaches that entry, not hours early.
             const resolved = await require('./sources').resolveSource(piece.sourceInput,
-              { ...this.config, musicMode: piece.musicMode });
+              { ...this.config, musicMode: piece.musicMode, allowJellyfinReference: true });
             piece.control.signal.throwIfAborted();
             if (!resolved?.available || resolved.kind === 'youtube-playlist') {
               const error = new Error(resolved?.note || 'Queued playlist video is unavailable');
@@ -1380,7 +1380,7 @@ class StreamManager {
             await sleep(piece.retryDelayMs, undefined, { signal: piece.control.signal });
             if (piece.sourceInput && !piece.browserPageUrl) {
               const resolved = await require('./sources').resolveSource(piece.sourceInput,
-                { ...this.config, musicMode: piece.musicMode });
+                { ...this.config, musicMode: piece.musicMode, allowJellyfinReference: true });
               piece.control.signal.throwIfAborted();
               if (!resolved?.available || resolved.isLive !== piece.isLive) {
                 throw new Error(resolved?.note || 'Source unavailable during recovery');
@@ -2028,7 +2028,7 @@ class StreamManager {
       this._statusRateSample = { link, at: now, bytes: rtcBytesSent };
     }
     return { guildId: link.guildId, channelId: link.channelId,
-      streamUrl: piece?.videoUrl || piece?.streamUrl || null,
+      streamUrl: /^jellyfin:/i.test(piece?.sourceInput || '') ? null : piece?.videoUrl || piece?.streamUrl || null,
       title: (piece?.shareTvChannel || piece?.shareTvMetadata) && !piece.isFiller && piece.contentTitle ? piece.contentTitle : piece?.title || null,
       startedAt: piece?.startedAt || link.joinedAt,
       elapsedMs: Date.now() - (piece?.startedAt || link.joinedAt),
@@ -2061,7 +2061,7 @@ class StreamManager {
 
   _queueItem(piece) {
     return { id: piece.queueId, sourceKind: piece.sourceKind || null, contentTitle: piece.contentTitle || null, title: piece.title || (piece.isFiller ? 'Filler' : 'Untitled video'),
-      thumbnail: piece.thumbnail || null,
+      thumbnail: /^jellyfin:/i.test(piece.sourceInput || '') ? null : piece.thumbnail || null,
       presenceTitle: presenceText(String(piece.presenceTitle || '').slice(0, 16000)).slice(0, 500) || null,
       presenceDetails: presenceText(String(piece.presenceDetails || '').slice(0, 16000)).slice(0, 1000) || null,
       programmeDescription: presenceText(String(piece.programmeDescription || '').slice(0, 16000)).slice(0, 1000) || null,
@@ -2321,7 +2321,7 @@ class StreamManager {
   async startPlaylist({ guildId, channelId, entries, firstResolved, expectedVoice } = {}) {
     if (!guildId || !channelId) return { ok: false, message: M.STREAM_NEED_CHANNEL };
     if (!Array.isArray(entries) || !entries.length || !firstResolved?.available) {
-      return { ok: false, message: 'The YouTube playlist has no playable entries.' };
+      return { ok: false, message: 'The playlist has no playable entries.' };
     }
     const result = await this._serialize(async () => {
       if (expectedVoice && (guildId !== expectedVoice.guildId || channelId !== expectedVoice.channelId || !this._matchesExpectedVoice(expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
@@ -2336,6 +2336,7 @@ class StreamManager {
       const needed = entries.length;
       const available = Math.max(0, this.queueLimit - this._queuedMediaCount(existing ? this.voiceLink : null));
       if (needed > available) return { ok: false,
+        reason: 'queue-limit',
         message: `Playlist needs ${needed} queue slots, but only ${available} are free. Increase the queue limit in admin settings or clear the queue.` };
       const videoModule = await this.preparePlayback(await this._video());
       if (expectedVoice && (guildId !== expectedVoice.guildId || channelId !== expectedVoice.channelId || !this._matchesExpectedVoice(expectedVoice))) return { ok: false, message: 'Voice destination changed. Try again.' };
@@ -2348,7 +2349,7 @@ class StreamManager {
         sourceInput: entry.sourceInput,
         youtubeSourceHeight: index === 0 ? firstResolved.youtubeSourceHeight : undefined,
         youtubeResolvedAt: index === 0 ? firstResolved.youtubeResolvedAt : undefined,
-        sourceKind: index === 0 ? firstResolved.sourceKind || firstResolved.kind : 'youtube',
+        sourceKind: index === 0 ? firstResolved.sourceKind || firstResolved.kind : entry.sourceKind || 'youtube',
         presenceTitle: index === 0 ? firstResolved.presenceTitle ?? null : null,
         presenceDetails: index === 0 ? firstResolved.presenceDetails ?? null : null,
         contentTitle: index === 0 ? firstResolved.contentTitle || firstResolved.title : entry.title,

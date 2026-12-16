@@ -7,6 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { StreamSchedules } = require('./streamSchedules');
 const { searchYoutube: defaultSearchYoutube } = require('./youtubeSearch');
+const { createJellyfinCatalog, isJellyfinId } = require('./jellyfinCatalog');
 const { parseExternalChannels } = require('./externalChannels');
 const { sanitizeAvailableChannels } = require('./workerChannels');
 const { presenceText } = require('./streambot/presenceMetadata');
@@ -15,8 +16,8 @@ const { artworkScope } = require('./presenceArtwork');
 
 const WORKER_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const DISCORD_ID = /^\d{17,20}$/;
-const ACTIONS = new Set(['play', 'join', 'move', 'stop', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'clear-queue', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality', 'set-name']);
-const PUBLIC_ACTIONS = new Set(['toggle-music-mode', 'play', 'skip', 'scrub', 'seek', 'pause', 'resume', 'reorder', 'remove-queued', 'clear-queue']);
+const ACTIONS = new Set(['play', 'queue-jellyfin', 'join', 'move', 'stop', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'clear-queue', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality', 'set-name']);
+const PUBLIC_ACTIONS = new Set(['toggle-music-mode', 'play', 'queue-jellyfin', 'skip', 'scrub', 'seek', 'pause', 'resume', 'reorder', 'remove-queued', 'clear-queue']);
 const ACCESS_CODE = /^[a-z]{6}$/;
 const MAX_REORDER_ITEMS = 1000;
 const MAX_ACTION_BODY_BYTES = 64 * 1024;
@@ -90,7 +91,9 @@ function scopedStatus(status, thumbnailFor = null) {
 }
 
 function createStreamDashboard({ broker, client, getClient = () => client, password, token, createMcp, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
-  scheduleFilePath = null, scheduleConfig = {}, staticDir = path.resolve(__dirname, '../web/dist'), log = console.log, searchYoutube = defaultSearchYoutube, fetchThumbnail = (url, signal) => fetchPresenceArtwork(url, signal, { preserveAspect: true }) } = {}) {
+  scheduleFilePath = null, scheduleConfig = {}, staticDir = path.resolve(__dirname, '../web/dist'), log = console.log, searchYoutube = defaultSearchYoutube,
+  jellyfin = createJellyfinCatalog(), jellyfinPublic = process.env.JELLYFIN_PUBLIC_BROWSE === 'true',
+  fetchThumbnail = (url, signal) => fetchPresenceArtwork(url, signal, { preserveAspect: true }) } = {}) {
   const adminPassword = password || token;
   if (!adminPassword) return null;
   const schedules = new StreamSchedules({ broker, filePath: scheduleFilePath, log });
@@ -102,7 +105,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   catch (error) {
     mcpConfigurationFailed = true;
     const allowedSettings = new Set(['MCP_ENABLED', 'MCP_RESOURCE_URL', 'MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_GUILD_IDS',
-      'MCP_DISCORD_USER_ID', 'STREAM_DASHBOARD_SERVER_IDS',
+      'MCP_DISCORD_USER_ID', 'MCP_DISCORD_ADMIN_GUILD_IDS', 'STREAM_DASHBOARD_SERVER_IDS',
       'MCP_OAUTH_ISSUER', 'MCP_OAUTH_INTROSPECTION_URL', 'MCP_OAUTH_CLIENT_ID',
       'MCP_OAUTH_CLIENT_SECRET', 'MCP_OAUTH_SUBJECT', 'MCP_OAUTH_SCOPE']);
     const names = value => Array.isArray(value) ? value.filter(key => allowedSettings.has(key)).join(',') : '';
@@ -228,6 +231,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   const populatedServerIds = new Set(serverIds);
   const availableFor = worker => sanitizeAvailableChannels(worker?.availableChannels)
     .filter(channel => !populatedServerIds.size || populatedServerIds.has(channel.guildId));
+  const jellyfinEnabled = worker => jellyfin.enabled && worker?.capabilities?.includes('queue-jellyfin') === true;
   function profile(userId, guildId, reported = null) {
     // The worker reports its own identity at login. Local Discord caches can
     // provide a server nickname, but state polling never waits on REST.
@@ -300,7 +304,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
         return res.end(req.method === 'HEAD' ? undefined : bytes);
       }
-      const scopedMatch = /^\/api\/public\/([A-Za-z0-9_-]{1,32})\/(state|actions|search)$/.exec(url.pathname);
+      const scopedMatch = /^\/api\/public\/([A-Za-z0-9_-]{1,32})\/(state|actions|search|jellyfin)$/.exec(url.pathname);
       let scopedWorker = null;
       if (scopedMatch) {
         scopedWorker = publicWorkerFor(scopedMatch[1]);
@@ -310,11 +314,12 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           const current = publicWorkerFor(scopedMatch[1]);
           if (!current || current.connectedAt !== scopedWorker.connectedAt) return json(res, 404, { error: 'Player unavailable.' });
           return json(res, 200, { worker: { id: scopedWorker.id, online: true,
+            jellyfinEnabled: jellyfinPublic && jellyfinEnabled(broker.getWorker(scopedWorker.id)),
             musicMode: scopedWorker.musicMode === true,
             status: scopedFor(scopedWorker, scopedMatch[1]),
             profile: workerProfile } });
         }
-        if (scopedMatch[2] !== 'search' && (req.method !== 'POST' || scopedMatch[2] !== 'actions')) {
+        if (!['search', 'jellyfin'].includes(scopedMatch[2]) && (req.method !== 'POST' || scopedMatch[2] !== 'actions')) {
           return json(res, 405, { error: 'Method not allowed.' });
         }
       } else {
@@ -383,6 +388,35 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           return json(res, 502, { error: error.message || 'YouTube search failed.' });
         } finally { searchesInFlight--; }
       }
+      const jellyfinMatch = scopedMatch?.[2] === 'jellyfin' ? [null, scopedWorker.id]
+        : scopedWorker ? null : /^\/api\/workers\/([A-Za-z0-9_-]{1,32})\/jellyfin$/.exec(url.pathname);
+      if (jellyfinMatch) {
+        if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed.' });
+        const worker = broker.getWorker(jellyfinMatch[1]);
+        if (!jellyfinEnabled(worker) || (scopedWorker && !jellyfinPublic)) return json(res, 404, { error: 'Jellyfin browsing is unavailable.' });
+        const choices = ['q', 'seriesId', 'seasonId'].filter(key => url.searchParams.has(key));
+        if (choices.length !== 1) return json(res, 400, { error: 'Provide a search term, series ID, or season ID.' });
+        const [key] = choices;
+        const value = url.searchParams.get(key).trim();
+        if (key === 'q' ? value.length < 2 || value.length > 120 : !isJellyfinId(value)) {
+          return json(res, 400, { error: 'Invalid Jellyfin search or item ID.' });
+        }
+        if (scopedWorker && recordFailure(req, publicSearches) > 20) return json(res, 429, { error: 'Too many searches. Try again in a minute.' });
+        if (searchesInFlight >= 3) return json(res, 429, { error: 'Search is busy. Try again shortly.' });
+        searchesInFlight++;
+        try {
+          const items = await jellyfin[key === 'q' ? 'search' : key === 'seriesId' ? 'seasons' : 'episodes'](value);
+          if (scopedWorker) {
+            const current = publicWorkerFor(scopedMatch[1]);
+            if (!current || current.id !== worker.id || current.connectedAt !== worker.connectedAt) {
+              return json(res, 404, { error: 'Player unavailable.' });
+            }
+          }
+          return json(res, 200, { items });
+        } catch {
+          return json(res, 502, { error: 'Jellyfin could not return the requested items.' });
+        } finally { searchesInFlight--; }
+      }
       if (!scopedWorker && req.method === 'GET' && url.pathname === '/api/state') {
         const guildId = url.searchParams.get('guildId') || null;
         const online = new Map(broker.listWorkers().map(worker => [worker.id, worker]));
@@ -391,6 +425,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           id, online: online.has(id), userId: online.get(id)?.userId || null,
           connectedAt: online.get(id)?.connectedAt || null,
           status: publicStatus(online.get(id)?.status),
+          jellyfinEnabled: jellyfinEnabled(online.get(id)),
           queueLimit: online.get(id)?.queueLimit || 100,
           queueGapSeconds: online.get(id)?.queueGapSeconds ?? 15,
           videoQuality: online.get(id)?.videoQuality || null,
@@ -479,7 +514,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (operation === 'set-queue-gap') payload.seconds = body.seconds;
         if (['set-content-nickname', 'set-content-preview'].includes(operation)) payload.enabled = body.enabled;
         if (operation === 'set-content-preview' && body.snapshotEnabled !== undefined) payload.snapshotEnabled = body.snapshotEnabled;
-        if (['play', 'join', 'move'].includes(operation)) {
+        if (['play', 'join', 'move', 'queue-jellyfin'].includes(operation)) {
           const targetGuild = scopedWorker ? scopedWorker.status?.guildId : body.guildId;
           const targetChannel = scopedWorker ? scopedWorker.status?.channelId : body.channelId;
           if (!DISCORD_ID.test(String(targetGuild || '')) || !DISCORD_ID.test(String(targetChannel || ''))) {
@@ -492,6 +527,19 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           const source = String(body.source || '').trim();
           if (!source || source.length > 2048) return json(res, 400, { error: 'Enter a media URL or ShareTV slug.' });
           payload.source = source;
+        }
+        if (operation === 'queue-jellyfin') {
+          const worker = broker.getWorker(workerId);
+          if (!jellyfinEnabled(worker) || (scopedWorker && !jellyfinPublic)) return json(res, 403, { error: 'Jellyfin queueing is unavailable.' });
+          if (!isJellyfinId(body.itemId)) return json(res, 400, { error: 'Invalid Jellyfin item ID.' });
+          const status = worker.status;
+          const idle = !scopedWorker && !status?.inChannel && status?.alive !== true;
+          if (!idle && (!status?.inChannel || !status.alive || status.guildId !== payload.guildId || status.channelId !== payload.channelId)) {
+            return json(res, 409, { error: 'The worker’s voice channel changed. Refresh and try again.' });
+          }
+          payload.itemId = body.itemId;
+          payload.expectedVoice = { guildId: payload.guildId, channelId: payload.channelId, ...(idle ? { idle: true } : {}) };
+          payload.deadline = Date.now() + Math.max(1000, (broker.requestTimeoutMs || 60000) - 2000);
         }
         if (operation === 'scrub') {
           const delta = Number(body.deltaSec);

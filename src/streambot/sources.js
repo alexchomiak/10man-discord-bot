@@ -1145,11 +1145,31 @@ async function resolveJellyfinMetadata(raw, fetchImpl = fetch) {
   } catch { return null; }
 }
 
+// The opaque queue reference is safe to retain; authenticated playback URLs
+// are created only inside the worker when the entry reaches playback.
+function jellyfinResolved(item, catalog) {
+  const presence = jellyfinPresence({ Name: item.title, Type: item.type, SeriesName: item.seriesTitle,
+    ProductionYear: item.year, ParentIndexNumber: item.seasonNumber, IndexNumber: item.episodeNumber,
+    Overview: item.overview });
+  return { kind: 'jellyfin', sourceKind: 'jellyfin', available: true,
+    streamUrl: catalog.downloadUrl(item.id), title: item.title, contentTitle: item.title,
+    totalDurationSec: item.durationSec ?? null, thumbnail: null, isLive: false, ...presence };
+}
+
 async function resolveSource(input, config) {
   const cfg = config || {};
   const raw = String(input || '').trim();
   if (!raw) return { kind: 'unknown', available: false, note: M.SOURCE_UNRECOGNIZED };
 
+  if (/^jellyfin:/i.test(raw)) {
+    if (cfg.allowJellyfinReference !== true) return { kind: 'jellyfin', available: false, note: 'Use the Jellyfin catalog to queue this item.' };
+    try {
+      const catalog = require('../jellyfinCatalog').createJellyfinCatalog();
+      const item = await catalog.item(raw.slice('jellyfin:'.length));
+      if (!['Movie', 'Episode'].includes(item.type)) throw new Error('Unsupported item');
+      return jellyfinResolved(item, catalog);
+    } catch { return { kind: 'jellyfin', available: false, note: 'Jellyfin item is unavailable.' }; }
+  }
   const playlist = await resolveYoutubePlaylist(raw, cfg);
   if (playlist) return playlist;
 
@@ -1240,6 +1260,7 @@ module.exports = {
   resolveDirect,
   resolveYtdlp,
   resolveJellyfinMetadata,
+  jellyfinResolved,
   isYoutubeHlsUrl,
   looksLikeShareTv,
   // primitives (used by tests and advanced consumers):

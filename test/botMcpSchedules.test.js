@@ -3,6 +3,33 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createScheduleTools } = require('../src/botMcpSchedules');
 const guildId = '123456789012345678';
+test('MCP queues a whole Jellyfin season by title and number on the selected worker', async () => {
+  const channelId = '234567890123456789', seriesId = 'a'.repeat(32), seasonId = 'b'.repeat(32);
+  const calls = [];
+  const tools = createScheduleTools({ allowedGuildIds: [guildId], schedules: {},
+    jellyfin: { enabled: true,
+      search: async title => [{ id: seriesId, title, type: 'Series' }],
+      seasons: async id => { assert.equal(id, seriesId); return [{ id: seasonId, seasonNumber: 1 }]; },
+      episodes: async id => [{ id, type: 'Episode' }]
+    },
+    broker: { getWorker: () => ({ capabilities: ['queue-jellyfin'],
+      status: { guildId, channelId, inChannel: true, alive: true } }),
+      request: async (...args) => { calls.push(args); return { ok: true, detail: { count: 13 } }; }
+    }
+  });
+  const browse = tools.find(tool => tool.name === 'jellyfin-search').handler;
+  assert.deepEqual((await browse({ seasonId })).items, [{ id: seasonId, type: 'Episode' }]);
+  await assert.rejects(browse({ query: 'The Sopranos', seasonId }), /exactly one/);
+  const queue = tools.find(tool => tool.name === 'queue-jellyfin').handler;
+  assert.deepEqual(await queue({ workerId: 'one', title: 'The Sopranos', seasonNumber: '1' }), { ok: true, count: 13 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'queue-jellyfin');
+  assert.equal(calls[0][1].itemId, seasonId);
+  assert.deepEqual(calls[0][1].expectedVoice, { guildId, channelId });
+  assert.equal(calls[0][2], 'one');
+  await assert.rejects(queue({ workerId: 'one', title: 'The Sopranos', seasonNumber: '2' }), /matching season/);
+  assert.equal(calls.length, 1);
+});
 test('MCP scheduling restricts destinations and filters schedule reads', async () => {
   const calls = [];
   const tools = createScheduleTools({ allowedGuildIds: [guildId], shareTvBase: 'https://sharetv.example', broker: {

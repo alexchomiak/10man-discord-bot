@@ -411,6 +411,12 @@ Use `/party create name [private]` to create a named party. The optional private
 
 The bot needs View Channels, Connect, Move Members, Manage Channels and Manage Roles. Its role must be above the party roles it manages. Party records persist in the configured SQLite data file. Empty parties enter cleanup and are checked every `PARTY_CLEANUP_INTERVAL_MINUTES` (default 15). Cleanup removes the voice channel, associated role and stored record, with restart reconciliation and retries for failed deletions.
 
+### Jellyfin browsing
+
+Set `JELLYFIN_BASE_URL` and `JELLYFIN_API_KEY` on the main bot and streaming workers. Use the Jellyfin server URL, including any base path. Set optional `JELLYFIN_USER_ID` to scope library browsing to a Jellyfin user. In the expanded admin player, open **Browse Jellyfin** to find a movie or episode, or open a series and queue a whole season. The entire season must fit the worker’s available queue capacity. Public player links can browse and queue from the library when `JELLYFIN_PUBLIC_BROWSE=true` is set on the main bot.
+
+Use `discord-control` with `jellyfin-search` to find an item or browse a series or season. Use `queue-jellyfin` with the worker ID and an item ID, or pass an exact movie title or a series title and season number. For example, use `{"command":"queue-jellyfin","arguments":{"workerId":"one","title":"The Sopranos","seasonNumber":"1"}}` to queue Season 1 on a worker already in voice.
+
 ### ChatGPT bot controls
 
 Enable `MCP_ENABLED=true` on the instance running the main bot, broker and dashboard. Set `MCP_RESOURCE_URL` to the dashboard's externally reachable HTTPS URL with the `/mcp` path. Route both `/mcp` and `/.well-known/oauth-protected-resource/mcp` to the dashboard and forward the Authorization header. The normal dashboard password is separate.
@@ -419,7 +425,13 @@ Set `MCP_DISCORD_GUILD_ID` to the home server and `MCP_DISCORD_USER_ID` to the o
 
 Add the custom MCP server in ChatGPT with the resource URL and **OAuth**. Use an OAuth provider with discovery and Authorization Code + PKCE S256. If registering a static ChatGPT client, register the exact redirect URI shown by ChatGPT and enter that client's credentials in ChatGPT. Those credentials can differ from the bot's introspection credentials. Configure the provider to issue access tokens for this resource and scope. See [ChatGPT plugin authentication](https://developers.openai.com/plugins/build/auth).
 
-The server exposes one tool, `discord-control`, with `command` and an optional `arguments` object. Subcommands are `join`, `play`, `pause`, `resume`, `skip`, `stop`, `queue`, `queue-list`, `queue-reorder`, `queue-remove`, `set-music-mode`, `list`, `move`, `party-create`, `party-split`, `list-stream-workers`, `list-stream-schedules`, `schedule-stream`, `cancel-stream-schedule`, `sharetv-create-link`, `sharetv-schedule-hint`, and `sharetv-catalog`. Existing Discord permissions and server/operator restrictions apply to each subcommand. Party commands require the party lobby configuration. The combined tool includes writes, so its metadata marks it as potentially destructive.
+The server exposes one tool, `discord-control`, with `command` and an optional `arguments` object. Subcommands are `join`, `play`, `pause`, `resume`, `skip`, `stop`, `queue`, `queue-list`, `queue-reorder`, `queue-remove`, `set-music-mode`, `jellyfin-search`, `queue-jellyfin`, `list`, `move`, `party-create`, `party-split`, `list-stream-workers`, `list-stream-schedules`, `schedule-stream`, `cancel-stream-schedule`, `sharetv-create-link`, `sharetv-schedule-hint`, and `sharetv-catalog`. Existing Discord permissions and server/operator restrictions apply to each subcommand. Party commands require the party lobby configuration. The combined tool includes writes, so its metadata marks it as potentially destructive.
+
+Server administration uses the same `discord-control` tool. Use `list-roles`, `create-role`, `edit-role`, `delete-role`, `assign-role`, and `remove-role` to manage roles. Use `list-channels`, `create-channel`, `edit-channel`, and `delete-channel` to manage text channels, voice channels, and categories. `create-channel` accepts `type` of `text`, `voice`, or `category`. Pass a category’s `parentId` to place a channel inside it. `send-message` posts as the primary bot with mention notifications disabled.
+
+`set-bot-nickname` changes the server nickname of a streaming worker by `workerId`. Omit `workerId` to change the primary bot’s nickname. Pass an empty `nickname` to reset it. A worker using content-derived nicknames may replace a manual nickname when the content changes.
+
+Admin commands default to `MCP_DISCORD_GUILD_ID`. Add a comma-separated `MCP_DISCORD_ADMIN_GUILD_IDS` on the main bot to authorize other servers that the primary bot belongs to. Commands check the configured operator’s and bot’s Discord permissions and role hierarchy.
 
 For example, call `discord-control` with `{"command":"party-create","arguments":{"name":"Movie Night","private":true}}` or `{"command":"list-stream-workers"}`. `schedule-stream` takes `workerId`, `guildId`, `channelId`, `startAt`, `sources`, and optional `nickname`. `move` takes `sourceChannelId`, `channelId`, and `userIds`. `party-split` takes two `names`. `list-stream-schedules` takes `workerId`, and `cancel-stream-schedule` additionally takes `scheduleId`. ShareTV hint takes `source`, and catalog search takes `query`. Existing ShareTV links can be scheduled directly. Catalog search requires the ShareTV API extension below.
 
