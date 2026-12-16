@@ -49,12 +49,16 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
     return result;
   }
   async function request(path, params) {
+    let failure = 'connection';
+    let upstreamStatus;
     try {
       const response = await fetchImpl(url(path, params).toString(), {
-        headers: { accept: 'application/json', 'X-Emby-Token': token },
+        headers: { accept: 'application/json', Authorization: `MediaBrowser Token=${JSON.stringify(token)}` },
         redirect: 'error', signal: AbortSignal.timeout(8000)
       });
-      if (!response.ok) throw new Error('request');
+      upstreamStatus = response.status;
+      if (!response.ok) { failure = [401, 403].includes(response.status) ? 'authentication' : 'http'; throw new Error('request'); }
+      failure = 'invalid-response';
       // Bound response reads even if the server ignores Limit or omits Content-Length.
       if (Number(response.headers?.get('content-length')) > 4 * 1024 * 1024) throw new Error('size');
       let bytes = 0;
@@ -65,7 +69,13 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
         chunks.push(chunk);
       }
       return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    } catch { throw new Error('Jellyfin catalog request failed'); }
+    } catch (cause) {
+      const error = new Error('Jellyfin catalog request failed');
+      error.code = 'JELLYFIN_DEPENDENCY';
+      error.reason = cause?.name === 'TimeoutError' || cause?.name === 'AbortError' ? 'timeout' : failure;
+      if (Number.isInteger(upstreamStatus)) error.upstreamStatus = upstreamStatus;
+      throw error;
+    }
   }
   async function list(path, params, { complete = true, paginated = true } = {}) {
     const found = [];
@@ -126,7 +136,7 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
     downloadUrl(id) {
       const result = url(`Items/${jellyfinId(id)}/Download`);
       result.searchParams.delete('UserId');
-      result.searchParams.set('api_key', token);
+      result.searchParams.set('ApiKey', token);
       return result.toString();
     }
   };

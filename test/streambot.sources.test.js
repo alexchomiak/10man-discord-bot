@@ -898,7 +898,8 @@ test('Jellyfin Download URL keeps yt-dlp playback and adds item title, runtime, 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const url = `http://127.0.0.1:${server.address().port}/Items/${id}/Download?ApiKey=test-key`;
+  const url = `http://127.0.0.1:${server.address().port}/Items/${id}/Download?api_key=test-key`;
+  const before = readFakeLog().length;
   const result = await resolveSource(url, CfgPlain);
   assert.equal(result.streamUrl, 'https://manifest.example/hls/master.m3u8');
   assert.equal(result.title, 'The Series — Episode 3');
@@ -908,6 +909,7 @@ test('Jellyfin Download URL keeps yt-dlp playback and adds item title, runtime, 
   assert.match(result.thumbnail, new RegExp(`/Items/${id}/Images/Primary`));
   assert.equal(paths.length, 1, 'metadata lookup must not download media');
   assert.match(paths[0], /ApiKey=test-key/);
+  assert.ok(readFakeLog().slice(before).some(call => call.argv.some(arg => arg.includes('/Download?ApiKey=test-key'))));
   metadataAvailable = false;
   const fallback = await resolveSource(url, CfgPlain);
   assert.equal(fallback.available, true);

@@ -1095,8 +1095,11 @@ function jellyfinDownload(raw) {
     if (!['http:', 'https:'].includes(url.protocol)) return null;
     const match = /^(.*)\/Items\/([a-f0-9]{32})\/Download\/?$/i.exec(url.pathname);
     if (!match) return null;
-    const key = [...url.searchParams.keys()].find(name => /^(apikey|api_key)$/i.test(name));
-    return { url, prefix: match[1], itemId: match[2], key, token: key ? url.searchParams.get(key) : null };
+    const keys = [...url.searchParams.keys()].filter(name => /^(apikey|api_key)$/i.test(name));
+    const token = url.searchParams.get('ApiKey') ?? (keys.length ? url.searchParams.get(keys[0]) : null);
+    for (const key of keys) url.searchParams.delete(key);
+    if (token !== null) url.searchParams.set('ApiKey', token);
+    return { url, prefix: match[1], itemId: match[2], token };
   } catch { return null; }
 }
 
@@ -1106,7 +1109,7 @@ async function resolveJellyfinMetadata(raw, fetchImpl = fetch) {
   const itemUrl = new URL(source.url);
   itemUrl.pathname = `${source.prefix}/Items/${source.itemId}`;
   itemUrl.search = '';
-  if (source.token) itemUrl.searchParams.set(source.key, source.token);
+  if (source.token) itemUrl.searchParams.set('ApiKey', source.token);
   try {
     const response = await fetchImpl(itemUrl.toString(), {
       headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(3500)
@@ -1138,7 +1141,7 @@ async function resolveJellyfinMetadata(raw, fetchImpl = fetch) {
       imageUrl.pathname = `${source.prefix}/Items/${imageId}/Images/${imageType}`;
       imageUrl.search = '';
       imageUrl.searchParams.set('maxWidth', '640');
-      if (source.token) imageUrl.searchParams.set(source.key, source.token);
+      if (source.token) imageUrl.searchParams.set('ApiKey', source.token);
       thumbnail = imageUrl.toString();
     }
     return { title, totalDurationSec, thumbnail, ...jellyfinPresence(item) };
@@ -1189,9 +1192,10 @@ async function resolveSource(input, config) {
 
   const isHttp = /^https?:\/\//i.test(raw);
   const isPrefixed = /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]+$/.test(raw);
-  if (jellyfinDownload(raw)) {
+  const jellyfin = jellyfinDownload(raw);
+  if (jellyfin) {
     const metadataRequest = resolveJellyfinMetadata(raw);
-    const playback = await resolveYtdlp(raw, cfg);
+    const playback = await resolveYtdlp(jellyfin.url.toString(), cfg);
     // Metadata must not turn a slow item API into a slow playback command.
     let graceTimer;
     const metadata = await Promise.race([

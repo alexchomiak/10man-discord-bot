@@ -73,7 +73,13 @@ test('Jellyfin dashboard browsing and queueing respect the player link setting a
     request: async (...args) => { calls.push(args); return { ok: true, detail: { count: 13 } }; }
   };
   const dashboard = createStreamDashboard({ broker, password: 'password', randomCodes: true, host: '127.0.0.1', port: 0, log: () => {},
-    jellyfinPublic: false, jellyfin: { enabled: true, seasons: async () => [{ id: seasonId, title: 'Season 1', type: 'Season' }] }
+    jellyfinPublic: false, jellyfin: {
+      enabled: true,
+      seasons: async () => [{ id: seasonId, title: 'Season 1', type: 'Season' }],
+      search: async () => { throw Object.assign(new Error('Sensitive upstream details'), {
+        code: 'JELLYFIN_DEPENDENCY', reason: 'authentication', upstreamStatus: 401
+      }); }
+    }
   });
   dashboard.listen();
   await once(dashboard.server, 'listening');
@@ -87,6 +93,12 @@ test('Jellyfin dashboard browsing and queueing respect the player link setting a
   assert.equal((await fetch(base + publicPath + browse)).status, 404);
   const found = await fetch(base + adminPath + browse, { headers });
   assert.deepEqual(await found.json(), { items: [{ id: seasonId, title: 'Season 1', type: 'Season' }] });
+  const failed = await fetch(base + adminPath + '/jellyfin?q=Sopranos', { headers });
+  assert.equal(failed.status, 424);
+  const failure = await failed.json();
+  assert.equal(failure.upstreamStatus, 401);
+  assert.match(failure.error, /configured credentials/);
+  assert.doesNotMatch(JSON.stringify(failure), /Sensitive upstream details/);
   const queue = (pathname, destination) => fetch(base + pathname + '/actions', { method: 'POST', headers,
     body: JSON.stringify({ operation: 'queue-jellyfin', itemId: seasonId, guildId, channelId: destination })
   });

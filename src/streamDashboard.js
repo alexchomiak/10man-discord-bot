@@ -413,7 +413,18 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
             }
           }
           return json(res, 200, { items });
-        } catch {
+        } catch (error) {
+          const reasons = {
+            authentication: 'Jellyfin rejected the configured credentials. Ask the operator to check its API key.',
+            connection: 'Could not connect to Jellyfin. Ask the operator to check its address and network connection.',
+            timeout: 'Jellyfin took too long to respond. Please try again.',
+            http: 'Jellyfin returned an HTTP error. Please try again or contact the operator.',
+            'invalid-response': 'Jellyfin returned an invalid response. Ask the operator to check its address and proxy configuration.'
+          };
+          if (error?.code === 'JELLYFIN_DEPENDENCY' && Object.hasOwn(reasons, error.reason)) {
+            return json(res, 424, { error: reasons[error.reason], reason: error.reason,
+              ...(Number.isInteger(error.upstreamStatus) && error.upstreamStatus >= 100 && error.upstreamStatus <= 599 ? { upstreamStatus: error.upstreamStatus } : {}) });
+          }
           return json(res, 502, { error: 'Jellyfin could not return the requested items.' });
         } finally { searchesInFlight--; }
       }

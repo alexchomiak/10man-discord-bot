@@ -6,6 +6,7 @@ import { Toaster, toast } from 'sonner';
 import { createPortal } from 'react-dom';
 import ScheduleModal from './ScheduleModal';
 import PublicAurora from './PublicAurora';
+import { readApiResponse } from './apiResponse.mjs';
 
 const brandTitle = document.querySelector('meta[name="stream-brand-title"]')?.content || 'Chomirack';
 document.title = `Stream Deck · ${brandTitle}`;
@@ -36,13 +37,7 @@ async function api(answer, route, options = {}) {
     const response = await fetch(apiRoute(route), { ...options, signal: controller.signal,
       headers: { ...(answer ? { Authorization: `Bearer ${answer}` } : {}),
         ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
-    const result = await response.json();
-    if (!response.ok || result.ok === false) {
-      const error = new Error(result.error || result.message || `Request failed (${response.status})`);
-      error.status = response.status;
-      throw error;
-    }
-    return result;
+    return await readApiResponse(response);
   } finally { clearTimeout(timer); }
 }
 

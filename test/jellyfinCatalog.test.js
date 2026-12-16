@@ -32,7 +32,10 @@ test('catalog authenticates with headers and projects safe metadata', async () =
   assert.equal(calls[0].url.pathname, '/prefix/Items');
   assert.equal(calls[0].url.searchParams.get('SearchTerm'), 'movie');
   assert.equal(calls[0].url.toString().includes('SECRET'), false);
-  assert.equal(calls[0].options.headers['X-Emby-Token'], 'SECRET');
+  assert.equal(calls[0].options.headers.Authorization, 'MediaBrowser Token="SECRET"');
+  assert.equal(calls[0].options.headers['X-Emby-Token'], undefined);
+  assert.equal(new URL(catalog.downloadUrl(id(1))).searchParams.get('ApiKey'), 'SECRET');
+  assert.equal(new URL(catalog.downloadUrl(id(1))).searchParams.has('api_key'), false);
   assert.equal(calls[0].options.redirect, 'error');
   assert.ok(calls[0].options.signal instanceof AbortSignal);
   assert.equal(new URL(catalog.downloadUrl(id(1))).pathname, `/prefix/Items/${id(1)}/Download`);
@@ -81,4 +84,10 @@ test('known season avoids a repeated item request and validates identity', async
   assert.equal(calls.length, 1);
   await assert.rejects(catalog.episodes(id(99), { id: id(97), type: 'Season', seriesId: id(98) }), /Invalid/);
   assert.equal(calls.length, 1);
+});
+test('dependency diagnostics expose only safe reasons and status', async () => {
+  for (const [status, reason] of [[401, 'authentication'], [503, 'http'], [200, 'invalid-response']]) {
+    const catalog = createJellyfinCatalog({ baseUrl: 'https://example.com', apiKey: 'SECRET', fetchImpl: async () => new Response('private details SECRET', { status }) });
+    await assert.rejects(catalog.search('movie'), error => error.code === 'JELLYFIN_DEPENDENCY' && error.reason === reason && error.upstreamStatus === status && !JSON.stringify(error).includes('SECRET'));
+  }
 });
