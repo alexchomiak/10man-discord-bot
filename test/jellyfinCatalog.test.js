@@ -39,10 +39,13 @@ test('catalog authenticates with headers and projects safe metadata', async () =
   assert.equal(calls[0].options.redirect, 'error');
   assert.ok(calls[0].options.signal instanceof AbortSignal);
   assert.equal(new URL(catalog.downloadUrl(id(1))).pathname, `/prefix/Items/${id(1)}/Download`);
+  await catalog.search('movie', { titlesOnly: true });
+  assert.equal(calls[1].url.searchParams.get('IncludeItemTypes'), 'Movie,Series');
+  assert.equal(calls[1].url.searchParams.get('EnableImages'), 'true');
 });
 test('season episodes paginate to completion and sort episode numbers', async () => {
   const { catalog, calls } = client(url => {
-    if (url.pathname.includes('/Items/')) return raw(99, 'Season', { SeriesId: id(98), IndexNumber: 2 });
+    if (url.pathname.endsWith('/Items')) return { Items: [raw(99, 'Season', { SeriesId: id(98), IndexNumber: 2 })] };
     const start = Number(url.searchParams.get('StartIndex'));
     return { Items: start === 0 ? [raw(3), raw(1)] : [raw(2)], TotalRecordCount: 3 };
   });
@@ -63,7 +66,7 @@ test('oversized, incomplete and duplicate collections fail atomically', async ()
 test('errors and mismatched item IDs never expose server messages or credentials', async () => {
   const catalog = createJellyfinCatalog({ baseUrl: 'https://example.com', apiKey: 'SECRET', fetchImpl: async () => { throw new Error('SECRET https://private'); } });
   await assert.rejects(catalog.item(id(1)), error => error.message === 'Jellyfin catalog request failed');
-  const mismatch = client(() => raw(2, 'Movie')).catalog;
+  const mismatch = client(() => ({ Items: [raw(2, 'Movie')] })).catalog;
   await assert.rejects(mismatch.item(id(1)), /Invalid Jellyfin catalog response/);
 });
 test('invalid optional user ID disables configuration without throwing', () => {
@@ -90,4 +93,29 @@ test('dependency diagnostics expose only safe reasons and status', async () => {
     const catalog = createJellyfinCatalog({ baseUrl: 'https://example.com', apiKey: 'SECRET', fetchImpl: async () => new Response('private details SECRET', { status }) });
     await assert.rejects(catalog.search('movie'), error => error.code === 'JELLYFIN_DEPENDENCY' && error.reason === reason && error.upstreamStatus === status && !JSON.stringify(error).includes('SECRET'));
   }
+});
+
+test('item lookup uses API-key compatible collection endpoint and exact IDs', async () => {
+  for (const type of ['Movie', 'Episode', 'Season']) {
+    const { catalog, calls } = client(() => ({ Items: [raw(1, type, { SeriesId: id(98) })] }));
+    const result = await catalog.item(id(1));
+    assert.equal(result.type, type);
+    assert.equal(result.seriesId, id(98));
+    assert.equal(calls[0].url.pathname, '/prefix/Items');
+    for (const [key, value] of Object.entries({ Ids: id(1), Recursive: 'true', Limit: '1', Fields: 'Overview', EnableUserData: 'false' })) {
+      assert.equal(calls[0].url.searchParams.get(key), value);
+    }
+    assert.equal(calls[0].url.searchParams.has('UserId'), false);
+  }
+  for (const response of [{}, { Items: [raw(1), raw(2)] }, { Items: [raw(2)] }]) {
+    await assert.rejects(client(() => response).catalog.item(id(1)), /Invalid Jellyfin catalog response/);
+  }
+  await assert.rejects(client(() => ({ Items: [] })).catalog.item(id(1)), error => error.code === 'JELLYFIN_ITEM_NOT_FOUND');
+  let requested;
+  const catalog = createJellyfinCatalog({ baseUrl: 'https://example.com', apiKey: 'SECRET', userId: id(9), fetchImpl: async url => {
+    requested = new URL(url);
+    return new Response(JSON.stringify({ Items: [raw(1)] }));
+  } });
+  await catalog.item(id(1));
+  assert.equal(requested.searchParams.get('UserId'), id(9));
 });

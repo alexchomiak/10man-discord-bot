@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { StreamControl } = require('../src/streambot/control');
 const { StreamManager } = require('../src/streambot/streamManager');
 const { jellyfinResolved } = require('../src/streambot/sources');
+const { createJellyfinCatalog } = require('../src/jellyfinCatalog');
 const itemId = 'a'.repeat(32);
 const episode = (id, title) => ({ id, title, type: 'Episode', durationSec: 100 });
 function setup(item = episode(itemId, 'Episode')) {
@@ -46,6 +47,22 @@ test('movie admission and voice/deadline guards fail without touching the queue'
   assert.equal((await control.execute('queue-jellyfin', { ...payload, channelId: 'other' })).ok, false);
   assert.equal(manager.voiceLink.pipeline.enqueue.length, 0);
   assert.equal((await control.execute('queue-jellyfin', payload)).ok, true);
+});
+test('episode queues with an API key and no Jellyfin user ID', async () => {
+  const { manager, payload } = setup();
+  const jellyfinCatalog = createJellyfinCatalog({ baseUrl: 'https://jellyfin.example', apiKey: 'secret', userId: '',
+    fetchImpl: async url => {
+      const request = new URL(url);
+      if (request.pathname !== '/Items' || request.searchParams.has('UserId')) return new Response(null, { status: 404 });
+      assert.equal(request.searchParams.get('Ids'), itemId);
+      return Response.json({ Items: [{ Id: itemId, Type: 'Episode', Name: 'Pilot', IndexNumber: 1 }],
+        TotalRecordCount: 1 });
+    } });
+  const control = new StreamControl({ streamManager: manager, jellyfinCatalog });
+  const result = await control.execute('queue-jellyfin', payload);
+  assert.equal(result.ok, true);
+  assert.equal(manager.voiceLink.pipeline.enqueue[0].title, 'Pilot');
+  assert.equal(JSON.stringify(result).includes('secret'), false);
 });
 test('voice changed during catalog preparation cannot admit any items', async () => {
   const { manager, control, catalog, payload } = setup();

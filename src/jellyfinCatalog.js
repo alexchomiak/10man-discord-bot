@@ -26,7 +26,8 @@ function catalogItem(raw) {
     durationSec: Number.isFinite(ticks) && ticks > 0 ? Math.round(ticks / 10000000) : null,
     seriesId: raw.SeriesId ? jellyfinId(raw.SeriesId) : null,
     seasonId: raw.SeasonId ? jellyfinId(raw.SeasonId) : null,
-    overview: presenceText(raw.Overview).slice(0, 2000)
+    overview: presenceText(raw.Overview).slice(0, 2000),
+    imageTag: typeof raw.ImageTags?.Primary === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(raw.ImageTags.Primary) ? raw.ImageTags.Primary : null
   };
 }
 function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey = process.env.JELLYFIN_API_KEY,
@@ -82,7 +83,7 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
     const seen = new Set();
     for (let start = 0; ; start = found.length) {
       const data = await request(path, { ...params, ...(paginated ? { StartIndex: start, Limit: PAGE_SIZE, EnableTotalRecordCount: true } : {}),
-        Fields: 'Overview', EnableImages: false, EnableUserData: false });
+        Fields: 'Overview', EnableImages: true, ImageTypeLimit: 1, EnableImageTypes: 'Primary', EnableUserData: false });
       if (!Array.isArray(data?.Items)) throw new Error('Invalid Jellyfin catalog response');
       if (complete && Number(data.TotalRecordCount) > MAX_ITEMS) throw new Error('Jellyfin collection exceeds 1000 items');
       for (const raw of data.Items) {
@@ -103,7 +104,17 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
   }
   async function item(id) {
     const expected = jellyfinId(id);
-    const result = catalogItem(await request(`Items/${expected}`));
+    // The single-item endpoint requires a user context on Jellyfin 12.
+    // The collection endpoint supports API keys with an optional UserId.
+    const data = await request('Items', { Ids: expected, Recursive: true, Limit: 1,
+      Fields: 'Overview', EnableImages: true, ImageTypeLimit: 1, EnableImageTypes: 'Primary', EnableUserData: false });
+    if (Array.isArray(data?.Items) && data.Items.length === 0) {
+      const error = new Error('Jellyfin item not found');
+      error.code = 'JELLYFIN_ITEM_NOT_FOUND';
+      throw error;
+    }
+    if (!Array.isArray(data?.Items) || data.Items.length !== 1) throw new Error('Invalid Jellyfin catalog response');
+    const result = catalogItem(data.Items[0]);
     if (result.id !== expected) throw new Error('Invalid Jellyfin catalog response');
     return result;
   }
@@ -111,10 +122,10 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
     (a.episodeNumber ?? Infinity) - (b.episodeNumber ?? Infinity) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
   return {
     enabled,
-    async search(query) {
+    async search(query, { titlesOnly = false } = {}) {
       const text = String(query || '').trim().slice(0, 200);
       if (!text) return [];
-      return list('Items', { SearchTerm: text, IsMissing: false, IncludeItemTypes: 'Movie,Series,Episode', Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }, { complete: false });
+      return list('Items', { SearchTerm: text, IsMissing: false, IncludeItemTypes: titlesOnly ? 'Movie,Series' : 'Movie,Series,Episode', Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }, { complete: false });
     },
     async seasons(seriesId) {
       const entries = await list(`Shows/${jellyfinId(seriesId)}/Seasons`, {}, { paginated: false });
@@ -133,6 +144,20 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
       return entries.sort(byNumber);
     },
     item,
+    async artwork(id, tag) {
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tag)) throw new Error('Invalid image tag');
+      const response = await fetchImpl(url(`Items/${jellyfinId(id)}/Images/Primary`, { tag, maxWidth: 480, quality: 85 }).toString(), {
+        headers: { Authorization: `MediaBrowser Token=${JSON.stringify(token)}` }, redirect: 'error', signal: AbortSignal.timeout(8000)
+      });
+      const type = response.headers.get('content-type')?.split(';')[0].trim();
+      if (!response.ok || !['image/jpeg', 'image/png', 'image/webp'].includes(type) || Number(response.headers.get('content-length')) > 2 * 1024 * 1024) throw new Error('Artwork unavailable');
+      let size = 0; const chunks = [];
+      for await (const chunk of response.body) { size += chunk.length; if (size > 2 * 1024 * 1024) throw new Error('Artwork too large'); chunks.push(chunk); }
+      const bytes = Buffer.concat(chunks);
+      const valid = type === 'image/jpeg' ? bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 : type === 'image/png' ? bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) : bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP';
+      if (!valid) throw new Error('Invalid artwork');
+      return { bytes, type };
+    },
     downloadUrl(id) {
       const result = url(`Items/${jellyfinId(id)}/Download`);
       result.searchParams.delete('UserId');

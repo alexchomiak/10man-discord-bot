@@ -75,7 +75,12 @@ test('Jellyfin dashboard browsing and queueing respect the player link setting a
   const dashboard = createStreamDashboard({ broker, password: 'password', randomCodes: true, host: '127.0.0.1', port: 0, log: () => {},
     jellyfinPublic: false, jellyfin: {
       enabled: true,
-      seasons: async () => [{ id: seasonId, title: 'Season 1', type: 'Season' }],
+      seasons: async () => [{ id: seasonId, title: 'Season 1', type: 'Season', imageTag: 'season-poster' }],
+      artwork: async (id, tag) => {
+        assert.equal(id, seasonId);
+        assert.equal(tag, 'season-poster');
+        return { type: 'image/jpeg', bytes: Buffer.from([255, 216, 255, 217]) };
+      },
       search: async () => { throw Object.assign(new Error('Sensitive upstream details'), {
         code: 'JELLYFIN_DEPENDENCY', reason: 'authentication', upstreamStatus: 401
       }); }
@@ -92,7 +97,15 @@ test('Jellyfin dashboard browsing and queueing respect the player link setting a
   assert.equal((await fetch(base + adminPath + browse)).status, 401);
   assert.equal((await fetch(base + publicPath + browse)).status, 404);
   const found = await fetch(base + adminPath + browse, { headers });
-  assert.deepEqual(await found.json(), { items: [{ id: seasonId, title: 'Season 1', type: 'Season' }] });
+  const { items: [{ artwork, ...season }] } = await found.json();
+  assert.deepEqual(season, { id: seasonId, title: 'Season 1', type: 'Season' });
+  assert.match(artwork, /^\/api\/workers\/one\/jellyfin\/artwork\//);
+  assert.equal((await fetch(base + artwork)).status, 401);
+  assert.equal((await fetch(base + artwork.replace('season-poster', 'other-poster'), { headers })).status, 404);
+  const image = await fetch(base + artwork, { headers });
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from([255, 216, 255, 217]));
   const failed = await fetch(base + adminPath + '/jellyfin?q=Sopranos', { headers });
   assert.equal(failed.status, 424);
   const failure = await failed.json();

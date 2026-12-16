@@ -70,7 +70,9 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
     if (operation === 'play-batch') return { ok: result?.ok === true, results: (result?.results || result?.detail?.results || []).map(item => ({ index: item.index, ok: item.ok === true, ...(item.processed === false ? { processed: false } : {}) })) };
     if (operation === 'queue-jellyfin' && result?.ok) return { ok: true, count: result.detail?.count ?? 1 };
     if (operation === 'queue-jellyfin') return { ok: false, error: result?.detail?.reason === 'queue-limit'
-      ? 'This selection exceeds the worker’s remaining queue capacity.' : 'Jellyfin queueing failed. Check the item, voice destination, and remaining queue capacity.' };
+      ? 'This selection exceeds the worker’s remaining queue capacity.' : result?.detail?.reason === 'jellyfin-lookup'
+        ? 'The worker could not read this item from the configured Jellyfin library.'
+        : 'Jellyfin queueing failed. Check the item, voice destination, and remaining queue capacity.' };
     return { ok: result?.ok === true, ...(operation === 'join' && result?.ok ? { guildId: args.guildId, channelId: args.channelId } : {}), ...(result?.detail?.noOp === true ? { noOp: true } : {}),
       ...(operation === 'play' ? { accepted: result?.ok === true, queued: result?.detail?.queued === true } : operation === 'toggle-music-mode' ? { enabled: result?.musicMode === true } : {}),
       ...(!result?.ok ? { error: 'Worker rejected the operation. Check its active voice destination and configuration.' } : {}) };

@@ -231,6 +231,10 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   const populatedServerIds = new Set(serverIds);
   const availableFor = worker => sanitizeAvailableChannels(worker?.availableChannels)
     .filter(channel => !populatedServerIds.size || populatedServerIds.has(channel.guildId));
+  const imageSecret = crypto.randomBytes(32);
+  const imageSignature = value => crypto.createHmac('sha256', imageSecret).update(value).digest('hex');
+  let imagesInFlight = 0;
+  const imageWaiters = [];
   const jellyfinEnabled = worker => jellyfin.enabled && worker?.capabilities?.includes('queue-jellyfin') === true;
   function profile(userId, guildId, reported = null) {
     // The worker reports its own identity at login. Local Discord caches can
@@ -304,7 +308,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
         return res.end(req.method === 'HEAD' ? undefined : bytes);
       }
-      const scopedMatch = /^\/api\/public\/([A-Za-z0-9_-]{1,32})\/(state|actions|search|jellyfin)$/.exec(url.pathname);
+      const scopedMatch = /^\/api\/public\/([A-Za-z0-9_-]{1,32})\/(state|actions|search|jellyfin(?:\/artwork\/[^/]+\/[^/]+\/[^/]+\/[^/]+)?)$/.exec(url.pathname);
       let scopedWorker = null;
       if (scopedMatch) {
         scopedWorker = publicWorkerFor(scopedMatch[1]);
@@ -319,7 +323,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
             status: scopedFor(scopedWorker, scopedMatch[1]),
             profile: workerProfile } });
         }
-        if (!['search', 'jellyfin'].includes(scopedMatch[2]) && (req.method !== 'POST' || scopedMatch[2] !== 'actions')) {
+        if (scopedMatch[2] !== 'search' && !scopedMatch[2].startsWith('jellyfin') && (req.method !== 'POST' || scopedMatch[2] !== 'actions')) {
           return json(res, 405, { error: 'Method not allowed.' });
         }
       } else {
@@ -388,6 +392,28 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           return json(res, 502, { error: error.message || 'YouTube search failed.' });
         } finally { searchesInFlight--; }
       }
+      const imageMatch = /^\/api\/(public|workers)\/([A-Za-z0-9_-]{1,32})\/jellyfin\/artwork\/([a-f0-9]{32})\/([A-Za-z0-9_-]{1,128})\/([0-9]+)\/([a-f0-9]{64})$/.exec(url.pathname);
+      if (imageMatch) {
+        const [, scope, owner, id, tag, expiry, signature] = imageMatch;
+        const worker = scope === 'public' ? scopedWorker : broker.getWorker(owner);
+        const payload = [scope, owner, id, tag, expiry, worker?.connectedAt].join(':');
+        if (!worker || !jellyfinEnabled(worker) || (scope === 'public' && !jellyfinPublic) || Number(expiry) < Date.now() || !sameToken(signature, imageSignature(payload)) || url.search) return json(res, 404, { error: 'Artwork unavailable.' });
+        if (!['GET', 'HEAD'].includes(req.method)) return json(res, 405, { error: 'Method not allowed.' });
+        if (imageWaiters.length >= 32) return json(res, 429, { error: 'Artwork busy.' });
+        if (imagesInFlight >= 4) await new Promise(resolve => imageWaiters.push(resolve));
+        else imagesInFlight++;
+        try {
+          if (res.destroyed) return;
+          const { bytes, type } = await jellyfin.artwork(id, tag);
+          res.writeHead(200, { 'Content-Type': type, 'Content-Length': bytes.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          return res.end(req.method === 'HEAD' ? undefined : bytes);
+        } catch { return json(res, 404, { error: 'Artwork unavailable.' }); }
+        finally {
+          const next = imageWaiters.shift();
+          if (next) next();
+          else imagesInFlight--;
+        }
+      }
       const jellyfinMatch = scopedMatch?.[2] === 'jellyfin' ? [null, scopedWorker.id]
         : scopedWorker ? null : /^\/api\/workers\/([A-Za-z0-9_-]{1,32})\/jellyfin$/.exec(url.pathname);
       if (jellyfinMatch) {
@@ -405,14 +431,18 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (searchesInFlight >= 3) return json(res, 429, { error: 'Search is busy. Try again shortly.' });
         searchesInFlight++;
         try {
-          const items = await jellyfin[key === 'q' ? 'search' : key === 'seriesId' ? 'seasons' : 'episodes'](value);
+          const items = await (key === 'q' ? jellyfin.search(value, { titlesOnly: true })
+            : key === 'seriesId' ? jellyfin.seasons(value) : jellyfin.episodes(value));
           if (scopedWorker) {
             const current = publicWorkerFor(scopedMatch[1]);
             if (!current || current.id !== worker.id || current.connectedAt !== worker.connectedAt) {
               return json(res, 404, { error: 'Player unavailable.' });
             }
           }
-          return json(res, 200, { items });
+          const scope = scopedWorker ? 'public' : 'workers';
+          const owner = scopedWorker ? scopedMatch[1] : worker.id;
+          const expiry = Date.now() + 10 * 60 * 1000;
+          return json(res, 200, { items: items.map(({ imageTag, ...entry }) => ({ ...entry, artwork: imageTag ? `/api/${scope}/${owner}/jellyfin/artwork/${entry.id}/${imageTag}/${expiry}/${imageSignature([scope, owner, entry.id, imageTag, expiry, worker.connectedAt].join(':'))}` : null })) });
         } catch (error) {
           const reasons = {
             authentication: 'Jellyfin rejected the configured credentials. Ask the operator to check its API key.',
@@ -607,7 +637,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
     res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream',
       'Cache-Control': filename === 'index.html' ? 'no-store' : 'public, max-age=3600',
       'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow',
-      'Content-Security-Policy': "default-src 'self'; img-src 'self' https: http: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'" });
+      'Content-Security-Policy': "default-src 'self'; img-src 'self' blob: https: http: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'" });
     if (req.method === 'HEAD') res.end();
     else if (filename === 'index.html') {
       res.end(brandDashboardHtml(data.toString('utf8'), publicId));

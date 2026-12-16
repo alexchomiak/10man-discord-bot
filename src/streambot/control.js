@@ -328,10 +328,18 @@ class StreamControl {
           ...(payload.deadline !== undefined ? { deadline: payload.deadline } : {}) };
         if (expectedVoice.guildId !== guildId || expectedVoice.channelId !== channelId ||
             !this.streamManager._matchesExpectedVoice(expectedVoice)) return this._result(false, 'Voice destination changed.');
+        let items;
         try {
           const item = await this.jellyfinCatalog.item(payload.itemId);
-          const items = item.type === 'Season' ? await this.jellyfinCatalog.episodes(item.id, item) : [item];
-          if (!items.length || items.some(entry => !['Movie', 'Episode'].includes(entry.type))) return this._result(false, 'Jellyfin item has no playable movies or episodes.');
+          items = item.type === 'Season' ? await this.jellyfinCatalog.episodes(item.id, item) : [item];
+        } catch (error) {
+          const message = error?.code === 'JELLYFIN_ITEM_NOT_FOUND' ? 'Jellyfin item was not found in the configured library.'
+            : error?.code === 'JELLYFIN_DEPENDENCY' && error.reason === 'authentication' ? 'Jellyfin rejected the worker’s API credentials.'
+              : 'The worker could not read this item from Jellyfin.';
+          return this._result(false, message, { detail: { reason: 'jellyfin-lookup' } });
+        }
+        if (!items.length || items.some(entry => !['Movie', 'Episode'].includes(entry.type))) return this._result(false, 'Jellyfin item has no playable movies or episodes.');
+        try {
           const entries = items.map(entry => ({ sourceInput: `jellyfin:${entry.id}`, sourceKind: 'jellyfin',
             title: entry.title, totalDurationSec: entry.durationSec }));
           const first = jellyfinResolved(items[0], this.jellyfinCatalog);
