@@ -5,6 +5,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { Toaster, toast } from 'sonner';
 import { createPortal } from 'react-dom';
 import ScheduleModal from './ScheduleModal';
+import ApiKeysModal from './ApiKeysModal';
 import PublicAurora from './PublicAurora';
 import { readApiResponse } from './apiResponse.mjs';
 
@@ -973,6 +974,7 @@ function AdminApp() {
   const [state, setState] = useState(null);
   const [guildId, setGuildId] = useState('');
   const [modal, setModal] = useState(null);
+  const [showApiKeys, setShowApiKeys] = useState(false);
   const [busy, setBusy] = useState({});
   const [error, setError] = useState('');
   useEffect(() => {
@@ -1039,7 +1041,7 @@ function AdminApp() {
       <div className="sidebar-section"><div className="sidebar-label">FLEET</div>{workers.map(worker => <a key={worker.id} href={`#/${worker.id}`} className={`sidebar-worker ${selectedWorkerId === worker.id ? 'active' : ''}`}><span className={`sidebar-status ${worker.online ? 'on' : ''}`} />{worker.profile?.displayName || worker.id}</a>)}</div>
       <div className="sidebar-footer"><span className="sidebar-status on" /> Broker connected <button onClick={() => { sessionStorage.removeItem('stream-dashboard-password'); setAnswer(''); }} title="Sign out">↪</button></div>
     </aside>
-    <main className={`main-content ${selectedWorkerId ? 'detail-mode' : ''}`}><div className="topbar"><div className="topbar-identity"><span className="mobile-brand-mark" aria-hidden="true">▶</span><div className="eyebrow">DASHBOARD / {selectedWorkerId ? `WORKER / ${selectedWorkerId.toUpperCase()}` : 'CONTROL ROOM'}</div></div><button className="icon-button" title="Refresh" aria-label="Refresh dashboard" onClick={() => void refresh()}><Icon name="refresh" /></button></div>
+    <main className={`main-content ${selectedWorkerId ? 'detail-mode' : ''}`}><div className="topbar"><div className="topbar-identity"><span className="mobile-brand-mark" aria-hidden="true">▶</span><div className="eyebrow">DASHBOARD / {selectedWorkerId ? `WORKER / ${selectedWorkerId.toUpperCase()}` : 'CONTROL ROOM'}</div></div><div className="admin-topbar-actions"><button className="secondary-button" onClick={() => setShowApiKeys(true)}>API keys</button><button className="icon-button" title="Refresh" aria-label="Refresh dashboard" onClick={() => void refresh()}><Icon name="refresh" /></button></div></div>
       <nav className="mobile-nav" aria-label="Stream workers"><a href="#/" className={!selectedWorkerId ? 'active' : ''}>All workers</a>{workers.map(worker => <a key={worker.id} href={`#/${worker.id}`} className={selectedWorkerId === worker.id ? 'active' : ''}>{worker.profile?.displayName || worker.id}</a>)}</nav>
       {selectedWorkerId ? <div className="detail-view">
         <section className="detail-intro"><div><a href="#/" className="back-link">← All workers</a><div className="eyebrow highlight">PLAYER · {selectedWorkerId.toUpperCase()}</div></div>
@@ -1058,6 +1060,7 @@ function AdminApp() {
       </>}
       <footer>{brandTitle} STREAM DECK <span>·</span> Persistent Go Live control</footer>
     </main>
+    {showApiKeys && <ApiKeysModal close={() => setShowApiKeys(false)} request={(route, options) => api(answer, route, options)} />}
     {modal?.kind === 'schedule' && <ScheduleModal worker={workers.find(worker => worker.id === modal.worker.id) || modal.worker} close={() => setModal(null)} request={scheduleRequest} channels={channelsFor(workers.find(worker => worker.id === modal.worker.id) || modal.worker)} ChannelPicker={ChannelPicker} loadChannels={() => loadWorkerChannels(modal.worker.id)} />}
     {modal && modal.kind !== 'schedule' && <Modal key={`${modal.kind}-${modal.worker.id}`} modal={modal} close={() => setModal(null)} action={action} guildId={guildId} />}
   </div>;

@@ -17,6 +17,7 @@ const { PersistentTrackFeeder } = require('./persistentTrackFeeder');
 // observe the patch.
 const demuxGuard = require('./demuxGuard');
 const telemetry = require('./telemetry');
+const { AppDiagnostics } = require('./appDiagnostics');
 const { createOtlpMetrics } = require('./otlpMetrics');
 const browserStream = require('./browserStream');
 const { isYoutubeHlsUrl } = require('./sources');
@@ -90,6 +91,7 @@ class StreamManager {
     this.queueLimit = this.config.streamQueueLimit || 100;
     this.queueGapSeconds = this.config.streamBufferSec ?? 15;
     this.metricSink = this.config.metricSink || null;
+    this.appDiagnostics = new AppDiagnostics(() => this._refreshDiagnostics());
     if (!this.metricSink && this.config.otelMetrics) {
       if (this.config.otelSampleInvalid) {
         log('error', 'STREAMBOT_OTEL_SAMPLE_MS must be 250, 500, or 1000; using 1000ms');
@@ -176,9 +178,50 @@ class StreamManager {
       streamer, videoModule, width: this.config.streamWidth || 1920,
       height: this.config.streamHeight || 1080, bitrateKbps: this.config.streamBitrate || 4000, frameRate: this.config.streamFrameRate || 30,
       videoCodec: this._outputCodec(),
-      diagnostics: this.config.verbose === true || !!this.metricSink,
-      transportLog: message => log('info', `[worker:${this.config.workerId || 'default'}] transport: ${message}`)
+      diagnostics: this.config.verbose === true || !!this.metricSink || this.appDiagnostics.active,
+      transportLog: message => {
+        log('info', `[worker:${this.config.workerId || 'default'}] transport: ${message}`);
+        this.appDiagnostics.event('transport', { message });
+      }
     });
+  }
+
+  _refreshDiagnostics() {
+    const link = this.voiceLink;
+    const piece = link?.pipeline?.activeWriter;
+    try { link?.pipeline?.feeder?.setDiagnostics?.(this.appDiagnostics.active || !!this.metricSink || this.config.verbose === true); }
+    catch { /* Some native transports do not expose receiver diagnostics. */ }
+    if (piece?.command && !piece.control.signal.aborted) this._startPieceTelemetry(link, piece);
+  }
+
+  _startPieceTelemetry(link, piece) {
+    piece.telemetry?.stop();
+    piece.telemetry = null;
+    if (!this.metricSink && !this.appDiagnostics.active) return;
+    try {
+      const feeder = link.pipeline.feeder;
+      const sampleIntervalMs = this.appDiagnostics.active ? this.appDiagnostics.capture.sampleMs : this.config.otelSampleMs;
+      // Consume the existing counters exactly once and fan out observations.
+      piece.output?.takeByteCounts?.();
+      piece.telemetry = telemetry.createTelemetry({
+        command: piece.command, sampleIntervalMs,
+        getOutputBytes: () => piece.output?.takeByteCounts?.(),
+        getRtcBytes: () => feeder.rtcBytesSent,
+        getTrackDiagnostics: () => feeder.takeDiagnostics?.(),
+        getBufferState: () => ({ producerBytes: piece.output?.readableLength || 0 }),
+        getVoiceConnection: () => link.streamer.voiceConnection?.streamConnection,
+        onMetrics: values => {
+          try { this.metricSink?.record(values); } catch { /* external exporter unavailable */ }
+          if (this.appDiagnostics.active) {
+            const context = { itemId: piece.queueId, sourceKind: piece.sourceKind || null,
+              positionSec: this.positionOf(piece), isLive: !!piece.isLive, isFiller: !!piece.isFiller };
+            this.appDiagnostics.record(values, context, piece.command?.process?.pid);
+          }
+        },
+        emitLog: false
+      });
+      piece.telemetry.start();
+    } catch { /* monitoring must never interrupt playback */ }
   }
 
   _getStreamer(videoModule) {
@@ -490,7 +533,7 @@ class StreamManager {
         '-rw_timeout', String(timeoutUs),
         '-user_agent', 'Mozilla/5.0'
       ]);
-      if (!piece?.isLive) {
+      if (!piece?.isLive && !piece?.benchmark) {
         const burstSec = Math.max(4, Math.ceil(Number(cfg.jitterBufferSec) || 4));
         // Leave headroom to refill after transient network/encoder stalls.
         // The bounded input queue and output pipe prevent unlimited prefetch.
@@ -677,6 +720,7 @@ class StreamManager {
       .audioCodec('libopus')
       .audioBitrate(`${audioKbps}k`)
       .addOutputOption('-lfe_mix_level', '1');
+    if (piece?.benchmark) command.addOutputOption('-t', String(piece.benchmark.durationSec));
 
     // Audio filters: start at 1.0 volume (matches the library's
     // volume@internal_lib=1.0 baseline) and hang the azmq broker endpoint off
@@ -1132,6 +1176,60 @@ class StreamManager {
     return this._buildDashMerge(videoModule, piece.streamUrl, null, piece.startOffsetSec, options, piece);
   }
 
+  async benchmarkJellyfin(streamUrl, { durationSec = 10, offsetSec = 0 } = {}) {
+    if (!Number.isInteger(durationSec) || durationSec < 3 || durationSec > 15 ||
+        !Number.isInteger(offsetSec) || offsetSec < 0 || offsetSec > 86400) {
+      return { ok: false, message: 'Benchmark duration must be 3–15 seconds and offset 0–86400 seconds.' };
+    }
+    if (this._benchmarkRunning) return { ok: false, message: 'A benchmark is already running.' };
+    this._benchmarkRunning = true;
+    const requestedAt = Date.now();
+    const benchmark = this._serialize(async () => {
+      if (Date.now() - requestedAt > 5000) return { ok: false, message: 'Worker is busy. Benchmark was not started.' };
+      if (this.voiceLink) return { ok: false, message: 'Leave the voice channel before benchmarking this worker.' };
+      const videoModule = await this._video();
+      const piece = { streamUrl, startOffsetSec: offsetSec, isLive: false, benchmark: { durationSec } };
+      const started = performance.now();
+      let frames = 0;
+      let bytes = 0;
+      let timedOut = false;
+      let result;
+      let timer;
+      try {
+        result = this._prepareSingle(videoModule, piece);
+        result.command.on('start', () => {
+          if (timedOut) { try { result.command.kill('SIGKILL'); } catch {} }
+        });
+        result.command.on('progress', progress => { frames = progress.frames || frames; });
+        result.output.on('data', chunk => { bytes += chunk.length; });
+        result.output.on('error', () => {});
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            try { result.command.kill('SIGKILL'); } catch {}
+            reject(new Error('Benchmark timeout'));
+          }, 40000);
+          timer.unref?.();
+        });
+        await Promise.race([result.promise, deadline]);
+        if (!bytes || result.command.process?.exitCode !== 0) return { ok: false, message: 'Benchmark did not complete successfully.' };
+        const elapsedSec = (performance.now() - started) / 1000;
+        return { ok: true, elapsedSec, durationSec, frames, bytes,
+          framesPerSecond: frames / elapsedSec, quality: this.videoQuality(),
+          hardwareDecode: this.config.hardwareDecode === true };
+      } catch {
+        return { ok: false, message: timedOut ? 'Benchmark timed out.' : 'FFmpeg benchmark failed.' };
+      } finally {
+        clearTimeout(timer);
+        if (result) {
+          try { result.command.kill('SIGKILL'); } catch {}
+          result.output.destroy();
+        }
+      }
+    });
+    return benchmark.finally(() => { this._benchmarkRunning = false; });
+  }
+
   _cancelPiece(piece) {
     if (!piece || piece.control.signal.aborted) return;
     piece.control.abort();
@@ -1447,22 +1545,7 @@ class StreamManager {
           result.output.on('error', failure);
           piece.control.signal.addEventListener('abort', () => finish(), { once: true });
           result.promise?.then(() => finish(), failure);
-          if (this.metricSink) try {
-            piece.telemetry = telemetry.createTelemetry({ command: result.command,
-              sampleIntervalMs: this.config.otelSampleMs,
-              getOutputBytes: () => result.output?.takeByteCounts?.(),
-              getRtcBytes: () => p.feeder.rtcBytesSent,
-              getTrackDiagnostics: () => p.feeder.takeDiagnostics?.(),
-              getBufferState: () => ({
-                producerBytes: result.output?.readableLength || 0,
-                pipelineBytes: 0,
-                pipelineCapacityBytes: 0
-              }),
-              getVoiceConnection: () => link.streamer.voiceConnection?.streamConnection,
-              onMetrics: values => this.metricSink.record(values),
-              emitLog: false });
-            piece.telemetry.start();
-          } catch {}
+          this._startPieceTelemetry(link, piece);
           await this._prebuffer(result.output, piece);
           if (piece.ffmpegFailure) throw piece.ffmpegFailure;
           appendTask = p.feeder.append(result.output, piece.control.signal, (frameMs, frame, isKeyframe) => {
@@ -1499,6 +1582,7 @@ class StreamManager {
               recoverVod = true;
               vodRecoveryReason = 'early EOF';
               const exit = piece.command?.ffmpegProc?.exitCode ?? piece.command?.process?.exitCode;
+              this.appDiagnostics.event('vod-interruption', { reason: 'early-EOF', positionSec: Math.round(this.positionOf(piece)), ffmpegExit: Number.isInteger(exit) ? exit : null });
               log('warn', `VOD interruption: reason=early-EOF ffmpeg_exit=${Number.isInteger(exit) ? exit : 'unknown'} ` +
                 `position_s=${Math.round(this.positionOf(piece))} remaining_s=${Math.round(remaining)}`);
             } else this._notifyEnded(piece, clean);
@@ -1526,6 +1610,7 @@ class StreamManager {
                 .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL]')
                 .replace(/[\r\n\t]+/g, ' ').slice(-2048);
               const exit = piece.command?.ffmpegProc?.exitCode ?? piece.command?.process?.exitCode;
+              this.appDiagnostics.event('vod-interruption', { reason: vodRecoveryReason, positionSec: Math.round(this.positionOf(piece)), ffmpegExit: Number.isInteger(exit) ? exit : null });
               log('warn', `VOD interruption: reason=${vodRecoveryReason} ffmpeg_exit=${Number.isInteger(exit) ? exit : 'unknown'} ` +
                 `position_s=${Math.round(this.positionOf(piece))} producer_buf=${piece.output?.readableLength || 0} ` +
                 `detail=${this._sanitize(detail)}`);

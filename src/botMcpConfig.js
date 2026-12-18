@@ -18,9 +18,9 @@ function httpsUrl(value) {
   return url;
 }
 
-function configureBotMcp({ env = process.env, getClient, partyManager, broker, schedules, fetchImpl }) {
-  if (!env.MCP_ENABLED || env.MCP_ENABLED === 'false') return null;
-  if (env.MCP_ENABLED !== 'true') {
+function configureBotMcp({ env = process.env, getClient, partyManager, broker, schedules, fetchImpl, controlOnly = false }) {
+  if (!controlOnly && (!env.MCP_ENABLED || env.MCP_ENABLED === 'false')) return null;
+  if (!controlOnly && env.MCP_ENABLED !== 'true') {
     const error = new Error('Invalid MCP configuration.');
     error.missingSettings = [];
     error.invalidSettings = ['MCP_ENABLED'];
@@ -29,12 +29,12 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
   const required = ['MCP_RESOURCE_URL', 'MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_USER_ID',
     'MCP_OAUTH_ISSUER', 'MCP_OAUTH_INTROSPECTION_URL', 'MCP_OAUTH_CLIENT_ID',
     'MCP_OAUTH_CLIENT_SECRET', 'MCP_OAUTH_SUBJECT'];
-  const missingSettings = required.filter(key => !env[key]);
+  const missingSettings = (controlOnly ? ['MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_USER_ID'] : required).filter(key => !env[key]);
   const invalidSettings = [];
   for (const key of ['MCP_DISCORD_GUILD_ID', 'MCP_DISCORD_USER_ID']) {
     if (env[key] && !/^\d{17,20}$/.test(env[key])) invalidSettings.push(key);
   }
-  for (const key of ['MCP_RESOURCE_URL', 'MCP_OAUTH_ISSUER', 'MCP_OAUTH_INTROSPECTION_URL']) {
+  for (const key of controlOnly ? [] : ['MCP_RESOURCE_URL', 'MCP_OAUTH_ISSUER', 'MCP_OAUTH_INTROSPECTION_URL']) {
     if (!env[key]) continue;
     try {
       const url = httpsUrl(env[key]);
@@ -47,7 +47,7 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     if (env[key] && env[key].split(',').some(id => id.trim() && !/^\d{17,20}$/.test(id.trim()))) invalidSettings.push(key);
   }
   const scope = env.MCP_OAUTH_SCOPE || 'bot:control';
-  if (!/^[A-Za-z0-9:._-]+$/.test(scope)) invalidSettings.push('MCP_OAUTH_SCOPE');
+  if (!controlOnly && !/^[A-Za-z0-9:._-]+$/.test(scope)) invalidSettings.push('MCP_OAUTH_SCOPE');
   if (missingSettings.length || invalidSettings.length) {
     const error = new Error('Invalid MCP configuration.');
     error.missingSettings = missingSettings;
@@ -72,13 +72,6 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     if (requestContext.targetUserId && result?.targetVoice && channels.some(channel => channel.guildId === result.targetVoice.guildId && channel.id === result.targetVoice.channelId)) requestContext.targetVoice = { guildId: result.targetVoice.guildId, channelId: result.targetVoice.channelId };
     return channels;
   }
-  const resourceUrl = httpsUrl(env.MCP_RESOURCE_URL);
-  const authenticate = createOAuthIntrospectionAuthenticator({
-    resource: resourceUrl.href, introspectionUrl: env.MCP_OAUTH_INTROSPECTION_URL,
-    issuer: env.MCP_OAUTH_ISSUER,
-    clientId: env.MCP_OAUTH_CLIENT_ID, clientSecret: env.MCP_OAUTH_CLIENT_SECRET,
-    subject: env.MCP_OAUTH_SUBJECT, scope, fetchImpl
-  });
   async function canUseChannel(channelId, selectedGuildId = guildId, workerId, requestContext) {
     if (streamingGuildIds && !streamingGuildIds.includes(selectedGuildId)) return false;
     if (workerId) {
@@ -129,9 +122,7 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     if (matches.length !== 1) throw new PartyError('The selected worker could not identify a single accessible voice channel for you. Check its server access or supply guildId and channelId.');
     return matches[0];
   }
-  return createBotMcp({
-    authenticate, resourceUrl: resourceUrl.href, authorizationServers: [env.MCP_OAUTH_ISSUER], scope,
-    tools: [createControlTool([
+  const tool = createControlTool([
       ...createVoiceTools({ getClient, partyManager, guildIds: [guildId], userId }),
       ...createAdminTools(discordAdmin),
       createNicknameTool(discordAdmin),
@@ -150,8 +141,16 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
           userId: env.JELLYFIN_USER_ID || '', ...(fetchImpl ? { fetchImpl } : {}) }),
         shareTvBase: env.SHARETV_BASE, shareTvApiKey: env.SHARETV_API_KEY,
         shareTvCatalogPath: env.SHARETV_MCP_CATALOG_PATH })
-    ])]
+    ]);
+  if (controlOnly) return tool;
+  const resourceUrl = httpsUrl(env.MCP_RESOURCE_URL);
+  const authenticate = createOAuthIntrospectionAuthenticator({
+    resource: resourceUrl.href, introspectionUrl: env.MCP_OAUTH_INTROSPECTION_URL,
+    issuer: env.MCP_OAUTH_ISSUER,
+    clientId: env.MCP_OAUTH_CLIENT_ID, clientSecret: env.MCP_OAUTH_CLIENT_SECRET,
+    subject: env.MCP_OAUTH_SUBJECT, scope, fetchImpl
   });
+  return createBotMcp({ authenticate, resourceUrl: resourceUrl.href, authorizationServers: [env.MCP_OAUTH_ISSUER], scope, tools: [tool] });
 }
 
 module.exports = { configureBotMcp };

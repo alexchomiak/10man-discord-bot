@@ -26,7 +26,7 @@ function createControlTool(operations) {
       schema.required?.includes(key) ? key : `[${key}]`);
     return `${command}(${fields.join(',')})`;
   }).join('; ');
-  return {
+  const tool = {
     name: 'discord-control',
     description: `Control Discord server administration, parties, voice, and streaming. Supply command and arguments. Required fields are unbracketed. ${usage}. For "join me", send join with workerId alone. To join a person, supply their exact Discord targetUserId. For a named destination, use list-stream-workers for that worker, then supply guildId and channelId to join. Set refresh true to refresh discovery. Optional guildId for admin, party, and member commands defaults to the home server. Use list-channels and list-roles to find IDs. create-channel type is text, voice, or category. Role permissions are an array of Discord permission names. color and userLimit are integers. To rename the primary bot, omit workerId from set-bot-nickname. An empty nickname resets it. party-create leaves the operator in place unless moveCreator is true. private, moveCreator and enabled are booleans. names, sources, userIds and ids are arrays of strings. play and queue take either source or sources (ordered, up to 10), using the web player's supported URLs and playlists. queue-reorder needs all waiting ids from queue-list; queue-remove needs the selected ids. jellyfin-search takes one of query, seriesId, or seasonId. queue-jellyfin takes itemId or an exact title with seasonNumber as a decimal string for TV, and uses the joined worker’s channel when omitted. Schedule times use ISO timestamps with timezone and schedule-stream sources are ShareTV links. sharetv-catalog returns programmeId/channelId and times. sharetv-create-link takes programmeId or channelId plus startsAt/endsAt Unix-second strings.`,
     inputSchema: {
@@ -49,6 +49,8 @@ function createControlTool(operations) {
         ? { ...args, command: 'party-create' } : args, principal);
     }
   };
+  Object.defineProperty(tool, 'commands', { value: [...registry].map(([command, { schema }]) => ({ command, arguments: schema })) });
+  return tool;
 }
 
 module.exports = { createControlTool };

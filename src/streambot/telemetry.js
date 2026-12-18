@@ -34,6 +34,7 @@ function createTelemetry(opts = {}) {
   let previousFrames = null;
   let duplicatedFrames = null;
   let droppedFrames = null;
+  let encoderSpeed = null;
   let progressAttached = false;
   function onProgress(progress) {
     progressAt = now();
@@ -43,6 +44,7 @@ function createTelemetry(opts = {}) {
     if (typeof line !== 'string' || !/^\s*frame=\s*\d+/.test(line)) return;
     duplicatedFrames = Number(/\bdup=\s*(\d+)/.exec(line)?.[1] || 0);
     droppedFrames = Number(/\bdrop=\s*(\d+)/.exec(line)?.[1] || 0);
+    encoderSpeed = Number(/\bspeed=\s*([\d.]+)x/.exec(line)?.[1] || NaN);
   }
   const defaultTimerFactory = (fn, ms) => { const t = setInterval(fn, ms); t.unref(); return t; };
   // If a custom timerFactory is supplied (tests), the default is still used as
@@ -58,6 +60,7 @@ function createTelemetry(opts = {}) {
   };
 
   const tagged = new WeakSet();
+  const listeners = [];
   const wsState = { main: 'ok', data: 'ok' };
   let outBytesWindow = 0;
   let outBytesTotal = 0;
@@ -73,8 +76,11 @@ function createTelemetry(opts = {}) {
     if (!ws || tagged.has(ws)) return;
     tagged.add(ws);
     try {
-      ws.on('close', (code) => { wsState[key] = `closed:${code === undefined ? 'unknown' : code}`; });
-      ws.on('error', (e) => { log('info', `tel: ws_${key} error: ${e && e.name}`); });
+      const close = code => { wsState[key] = `closed:${code === undefined ? 'unknown' : code}`; };
+      const error = e => { log('info', `tel: ws_${key} error: ${e && e.name}`); };
+      ws.on('close', close);
+      ws.on('error', error);
+      listeners.push({ ws, close, error });
     } catch { /* object not an EventEmitter — skip */ }
   }
 
@@ -149,6 +155,11 @@ function createTelemetry(opts = {}) {
       rtc_bytes_per_second: perSecond(rtcBytesWindow),
       producer_buffer_bytes: producerBytes,
       ffmpeg_frames_per_second: frameDelta === 'n/a' ? null : perSecond(frameDelta),
+      ffmpeg_duplicate_frames: duplicatedFrames,
+      ffmpeg_dropped_frames: droppedFrames,
+      ffmpeg_speed: Number.isFinite(encoderSpeed) ? encoderSpeed : null,
+      ffmpeg_alive: alive ? 1 : 0,
+      ffmpeg_exit_code: exitCode,
       ffmpeg_progress_age_ms: progressAt === null ? null : Math.round(Math.max(0, now() - progressAt)),
       voice_ws_open: wsState.main === 'ok' ? 1 : 0,
       stream_ws_open: wsState.data === 'ok' ? 1 : 0
@@ -245,6 +256,11 @@ function createTelemetry(opts = {}) {
     if (monitor) {
       disposeMonitor(monitor);
       monitor = null;
+    }
+    for (const { ws, close, error } of listeners.splice(0)) {
+      ws.removeListener?.('close', close);
+      ws.removeListener?.('error', error);
+      tagged.delete(ws);
     }
   }
 

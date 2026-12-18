@@ -13,6 +13,8 @@ const { sanitizeAvailableChannels } = require('./workerChannels');
 const { presenceText } = require('./streambot/presenceMetadata');
 const { fetchPresenceArtwork } = require('./streambot/presenceArtwork');
 const { artworkScope } = require('./presenceArtwork');
+const { AppApiKeys, SCOPES } = require('./appApiKeys');
+const { requiredScope, redactApiData, routeScope, commandScope, allowed, executeControl } = require('./appControlApi');
 
 const WORKER_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const DISCORD_ID = /^\d{17,20}$/;
@@ -90,13 +92,18 @@ function scopedStatus(status, thumbnailFor = null) {
   return value;
 }
 
-function createStreamDashboard({ broker, client, getClient = () => client, password, token, createMcp, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
+function createStreamDashboard({ broker, client, getClient = () => client, password, token, createMcp, createApiControl, randomCodes = false, configuredWorkerIds = [], channelIds = [], serverIds = [], host = '0.0.0.0', port = 8082,
   scheduleFilePath = null, scheduleConfig = {}, staticDir = path.resolve(__dirname, '../web/dist'), log = console.log, searchYoutube = defaultSearchYoutube,
   jellyfin = createJellyfinCatalog(), jellyfinPublic = process.env.JELLYFIN_PUBLIC_BROWSE === 'true',
   fetchThumbnail = (url, signal) => fetchPresenceArtwork(url, signal, { preserveAspect: true }) } = {}) {
   const adminPassword = password || token;
   if (!adminPassword) return null;
   const schedules = new StreamSchedules({ broker, filePath: scheduleFilePath, log });
+  let apiKeys, apiControl;
+  try { apiKeys = new AppApiKeys(scheduleFilePath ? path.join(path.dirname(scheduleFilePath), 'app-api-keys.json') : null); }
+  catch { log('[app-api] Key store unavailable. API key access disabled.'); }
+  try { apiControl = createApiControl?.(schedules); }
+  catch { log('[app-api] Discord command registry unavailable; check MCP Discord operator settings.'); }
   let mcp, mcpConfigurationFailed = false;
   try {
     mcp = createMcp?.(schedules);
@@ -212,7 +219,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   const json = (res, code, body) => {
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff' });
-    res.end(JSON.stringify(body));
+    res.end(JSON.stringify(res.appApiPrincipal ? redactApiData(body) : body));
   };
   const readBody = req => new Promise((resolve, reject) => {
     let size = 0; let oversized = false; const chunks = [];
@@ -272,6 +279,84 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
   }
   async function handle(req, res) {
     const url = new URL(req.url || '/', 'http://localhost');
+    const supplied = /^Bearer (.+)$/.exec(req.headers.authorization || '')?.[1];
+    if (/^\/api\/admin\/api-keys(?:\/[a-f0-9]{24})?$/.test(url.pathname)) {
+      if (!sameToken(adminPassword, supplied)) {
+        const count = recordFailure(req, authFailures);
+        return json(res, count > 30 ? 429 : 401, { error: 'Dashboard authentication required.' });
+      }
+      if (!apiKeys) return json(res, 503, { error: 'API key store unavailable.' });
+      if (url.pathname === '/api/admin/api-keys') {
+        if (req.method === 'GET') return json(res, 200, { keys: apiKeys.list(), scopes: SCOPES });
+        if (req.method === 'POST') {
+          const body = await readBody(req);
+          try {
+            const key = apiKeys.create(body);
+            log(`[app-api] key created id=${key.id}`);
+            return json(res, 201, { key });
+          } catch { return json(res, 400, { error: 'Could not create key. Check name, permissions and expiry.' }); }
+        }
+      } else if (req.method === 'DELETE') {
+        const id = url.pathname.split('/').pop();
+        if (!apiKeys.revoke(id)) return json(res, 404, { error: 'Key not found.' });
+        log(`[app-api] key revoked id=${id}`);
+        return json(res, 200, { ok: true });
+      }
+      return json(res, 405, { error: 'Method not allowed.' });
+    }
+    let apiPrincipal = null;
+    if (url.pathname === '/api/v1' || url.pathname.startsWith('/api/v1/')) {
+      apiPrincipal = apiKeys?.authenticate(supplied);
+      if (!apiPrincipal) {
+        const count = recordFailure(req, authFailures);
+        res.setHeader('WWW-Authenticate', 'Bearer');
+        return json(res, count > 30 ? 429 : 401, { error: 'API key required.' });
+      }
+      authFailures.delete(req.socket.remoteAddress || 'unknown');
+      res.appApiPrincipal = apiPrincipal;
+      if (apiPrincipal.throttled) return json(res, 429, { error: 'API rate limit exceeded.' });
+      if (url.pathname === '/api/v1/commands' && req.method === 'GET') {
+        return json(res, 200, { commands: (apiControl?.commands || []).filter(item =>
+          allowed(apiPrincipal, commandScope(item.command)) && (item.command !== 'play' || allowed(apiPrincipal, 'workers'))) });
+      }
+      if (url.pathname === '/api/v1/control' && req.method === 'POST') {
+        if (!apiControl) return json(res, 503, { error: 'Discord command registry unavailable.' });
+        const body = await readBody(req);
+        try {
+          const result = await executeControl(apiControl, body, apiPrincipal);
+          if (result.forbidden) return json(res, 403, { error: 'Insufficient permissions.' });
+          log(`[app-api] key=${apiPrincipal.id} command=${body.command}`);
+          return json(res, 200, result.result);
+        } catch (error) {
+          return json(res, 400, { error: error instanceof require('./partyManager').PartyError ? error.message : 'Control command failed.' });
+        }
+      }
+      const diagnostic = /^\/api\/v1\/workers\/([\w-]{1,32})\/(metrics|events|diagnostics|benchmark)$/.exec(url.pathname);
+      if (diagnostic) {
+        if (!allowed(apiPrincipal, 'monitoring')) return json(res, 403, { error: 'Insufficient permissions.' });
+        const [, workerId, kind] = diagnostic;
+        if (!broker.getWorker(workerId)?.capabilities?.includes('diagnostics')) return json(res, 409, { error: 'Worker offline or diagnostics unavailable.' });
+        const operation = kind === 'metrics' || kind === 'events' ? req.method === 'GET' && 'diagnostics-read'
+          : kind === 'benchmark' ? req.method === 'POST' && 'diagnostics-benchmark'
+          : req.method === 'POST' ? 'diagnostics-start' : req.method === 'DELETE' ? 'diagnostics-stop' : null;
+        if (!operation) return json(res, 405, { error: 'Method not allowed.' });
+        const body = req.method === 'POST' ? await readBody(req) : {};
+        try {
+          const result = await broker.request(operation, body, workerId);
+          log(`[app-api] key=${apiPrincipal.id} worker=${workerId} command=${operation}`);
+          if (!result?.ok) return json(res, 409, { error: result?.message || 'Diagnostic unavailable.' });
+          if (kind === 'events') return json(res, 200, { events: result.events || [] });
+          if (kind === 'metrics') {
+            const { events, ...metrics } = result;
+            return json(res, 200, metrics);
+          }
+          return json(res, 200, result);
+        } catch { return json(res, 502, { error: 'Diagnostic worker request failed.' }); }
+      }
+      url.pathname = url.pathname === '/api/v1/workers' ? '/api/state' : url.pathname.replace(/^\/api\/v1\//, '/api/');
+      const scope = routeScope(req.method, url.pathname);
+      if (!scope || (scope !== 'action' && !allowed(apiPrincipal, scope))) return json(res, 403, { error: 'Insufficient permissions or unknown API route.' });
+    }
     if (url.pathname === '/mcp' || url.pathname === '/.well-known/oauth-protected-resource/mcp') {
       if (mcp && await mcp.handle(req, res)) return;
       return json(res, mcpConfigurationFailed ? 503 : 404,
@@ -326,7 +411,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (scopedMatch[2] !== 'search' && !scopedMatch[2].startsWith('jellyfin') && (req.method !== 'POST' || scopedMatch[2] !== 'actions')) {
           return json(res, 405, { error: 'Method not allowed.' });
         }
-      } else {
+      } else if (!apiPrincipal) {
         const auth = String(req.headers.authorization || '');
         const supplied = auth.startsWith('Bearer ') ? auth.slice(7) : '';
         if (!sameToken(adminPassword, supplied)) {
@@ -442,7 +527,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           const scope = scopedWorker ? 'public' : 'workers';
           const owner = scopedWorker ? scopedMatch[1] : worker.id;
           const expiry = Date.now() + 10 * 60 * 1000;
-          return json(res, 200, { items: items.map(({ imageTag, ...entry }) => ({ ...entry, artwork: imageTag ? `/api/${scope}/${owner}/jellyfin/artwork/${entry.id}/${imageTag}/${expiry}/${imageSignature([scope, owner, entry.id, imageTag, expiry, worker.connectedAt].join(':'))}` : null })) });
+          return json(res, 200, { items: items.map(({ imageTag, ...entry }) => ({ ...entry, artwork: imageTag ? `/api/${apiPrincipal ? 'v1/' : ''}${scope}/${owner}/jellyfin/artwork/${entry.id}/${imageTag}/${expiry}/${imageSignature([scope, owner, entry.id, imageTag, expiry, worker.connectedAt].join(':'))}` : null })) });
         } catch (error) {
           const reasons = {
             authentication: 'Jellyfin rejected the configured credentials. Ask the operator to check its API key.',
@@ -529,6 +614,8 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
       if (req.method === 'POST' && actionMatch) {
         const body = await readBody(req);
         const operation = String(body?.operation || '');
+        if (apiPrincipal && !allowed(apiPrincipal, requiredScope(operation))) return json(res, 403, { error: 'Insufficient permissions.' });
+        if (apiPrincipal) log(`[app-api] key=${apiPrincipal.id} worker=${actionMatch[1]} command=${operation}`);
         if (!(scopedWorker ? PUBLIC_ACTIONS : ACTIONS).has(operation)) return json(res, 403, { error: 'Action not available on this page.' });
         const workerId = actionMatch[1];
         if (!WORKER_ID.test(workerId)) return json(res, 400, { error: 'Invalid worker ID.' });
@@ -548,7 +635,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         }
         if (operation === 'set-content-preview' && body.snapshotEnabled !== undefined && typeof body.snapshotEnabled !== 'boolean') return json(res, 400, { error: 'Snapshot enabled must be a boolean.' });
         if (operation === 'set-content-preview' && body.enabled && body.snapshotEnabled) return json(res, 400, { error: 'Preview modes are mutually exclusive.' });
-        const payload = { requestedBy: scopedWorker ? 'public-link' : 'dashboard' };
+        const payload = { requestedBy: scopedWorker ? 'public-link' : apiPrincipal ? 'app-api' : 'dashboard' };
         if (operation === 'toggle-music-mode' && body.enabled !== undefined) payload.enabled = body.enabled;
         if (operation === 'set-video-quality') { payload.height = body.height; payload.bitrateKbps = body.bitrateKbps; }
         if (operation === 'set-queue-limit') payload.limit = body.limit;
@@ -563,6 +650,12 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           }
           payload.guildId = String(targetGuild);
           payload.channelId = String(targetChannel);
+          if (apiPrincipal && ['play', 'queue-jellyfin'].includes(operation)) {
+            const status = broker.getWorker(workerId)?.status;
+            const sameChannel = status?.inChannel && status.guildId === payload.guildId && status.channelId === payload.channelId;
+            if (!sameChannel && !allowed(apiPrincipal, 'workers')) return json(res, 403, { error: 'Worker management permission required to join or switch channels.' });
+            if (!allowed(apiPrincipal, 'workers')) payload.expectedVoice = { guildId: payload.guildId, channelId: payload.channelId };
+          }
         }
         if (operation === 'play') {
           const source = String(body.source || '').trim();

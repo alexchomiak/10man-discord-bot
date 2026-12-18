@@ -34,12 +34,17 @@ class TimedTrack extends Writable {
     this.startPts = undefined;
     this.timeline = options.timeline || this;
     // Fixed-size counters only: never retain encoded packets or frame history.
-    this.diagnostics = options.diagnostics ? {
+    this.setDiagnostics(options.diagnostics === true);
+  }
+
+  setDiagnostics(enabled) {
+    if (!enabled) { this.diagnostics = null; return; }
+    this.diagnostics ??= {
       frames: 0, bytes: 0, maxGapMs: 0, resets: 0,
       sendCallMaxMs: 0, lateMaxMs: 0, ptsStepErrorMaxMs: 0,
       syncWaitMs: 0, rejectedFrames: 0, timestampResets: 0, lateResets: 0,
       lastAt: null, lastPts: null, keyAt: null
-    } : null;
+    };
   }
 
   takeDiagnostics() {
@@ -364,6 +369,17 @@ class PersistentTrackFeeder {
       if (voiceAudio) {
         try { audioConnection.mediaConnection.setSpeaking(false); } catch { /* voice link may have closed */ }
       }
+    }
+  }
+
+  setDiagnostics(enabled) {
+    if (this.diagnostics === enabled) return;
+    this.diagnostics = enabled;
+    this.active?.video.setDiagnostics(enabled);
+    this.active?.audio.setDiagnostics(enabled);
+    if (this.connection) {
+      this.videoTransport?.dispose?.();
+      this.videoTransport = configureVideoTransport(this.connection, { diagnostics: enabled });
     }
   }
 

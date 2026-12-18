@@ -454,3 +454,46 @@ ShareTV link creation is available through `discord-control` command `sharetv-cr
 MCP streaming control uses each worker’s dashboard channel discovery and lists channels where the configured operator also has View Channel and Connect permissions. With no server lists configured, each worker discovers the servers it has joined. If `STREAM_DASHBOARD_SERVER_IDS` or `MCP_DISCORD_GUILD_IDS` is configured on the main bot, MCP limits streaming to the home server and the IDs in those lists, subject to the selected worker’s own dashboard server list. The main bot can discover and use external destinations through the selected worker even if the primary Discord bot is absent from that server. Party commands, member moves, and scheduled streams use the home server.
 
 `join` with only `workerId` joins the configured operator’s current accessible voice channel. To join someone else, supply their Discord user ID as `targetUserId`. To choose a channel by name, call `list-stream-workers` for the selected worker and pass the destination’s `guildId` and `channelId` to `join`. Use `refresh: true` on the list call to refresh the worker’s discovery. A connected worker switches using the dashboard’s move path, which opens a new Go Live session in the destination and carries forward playback and the queue. Successful joins return the destination IDs for subsequent playback calls. Rebuild both the main bot and workers to enable worker-side discovery for MCP.
+
+### App Control API
+
+Sign in to the admin dashboard and open **API keys** in the top bar. Generate a named key, choose its permissions and expiry (1–365 days), and copy it once. Keys are hashed in `app-api-keys.json` alongside the schedule store in the persistent data directory. Revoke a key from the same dialog. Keys work with the versioned API using `Authorization: Bearer <key>` over HTTPS. Dashboard passwords and MCP OAuth continue to use their respective endpoints.
+
+- Monitoring: read and manage diagnostic captures and run bounded Jellyfin benchmarks.
+- Playback: queue, pause, resume, seek, skip, clear/reorder queues, and switch music mode.
+- Worker management: join, move, stop, rename, change previews, queue preferences and video quality. Also required when playback joins or switches a channel.
+- Scheduling: manage scheduled streams and ShareTV share creation.
+- Discord administration: use the existing Discord administration and party commands with the configured operator's permissions.
+
+All keys may read worker state and discover media/channels. Only the dashboard password can create or revoke API keys. The Discord control registry uses `MCP_DISCORD_GUILD_ID`, `MCP_DISCORD_USER_ID` and the existing allowed server settings, independently of whether MCP OAuth is enabled. Worker actions, monitoring and scheduling work without those Discord operator settings.
+
+| Method and path | Purpose |
+| --- | --- |
+| GET /api/v1/workers | Worker status, queues, configured quality, accessible channels |
+| GET /api/v1/commands | Permitted Discord command schemas |
+| POST /api/v1/control | Same command and arguments object as discord-control |
+| POST /api/v1/workers/:id/actions | Dashboard action object (operation, plus action fields) |
+| GET /api/v1/workers/:id/channels?refresh=true | Channel discovery |
+| GET /api/v1/workers/:id/search?q=term | YouTube search |
+| GET /api/v1/workers/:id/jellyfin?q=term | Jellyfin search; use seriesId or seasonId to browse |
+| GET/POST /api/v1/workers/:id/schedules | List or create scheduled playback |
+| PUT/DELETE /api/v1/workers/:id/schedules/:scheduleId | Edit or delete a schedule |
+| POST /api/v1/workers/:id/diagnostics | Start capture: durationSec (5–300), sampleMs (250/500/1000) |
+| DELETE /api/v1/workers/:id/diagnostics | Stop capture early |
+| GET /api/v1/workers/:id/metrics | Recent capture samples and status |
+| GET /api/v1/workers/:id/events | Recent capture transport and interruption events |
+| POST /api/v1/workers/:id/benchmark | Idle worker Jellyfin benchmark: itemId, durationSec (3–15), offsetSec (optional) |
+
+Both main app and stream workers must be rebuilt. No OpenTelemetry collector or verbose logging is required for diagnostic captures. One capture per worker is retained in memory (up to 1200 samples and 200 events), automatically stops after its duration, and is replaced by the next capture. It follows successive media while the capture is active. Metrics describe worker-side FFmpeg progress, buffer use, audio/video handoff, RTCP feedback, worker CPU/RSS and host memory/load; they do not measure a spectator's decoder. The benchmark uses the original Jellyfin file and the worker's configured encode graph, drains output locally, and disables input read-rate throttling for the benchmark only. It requires the selected worker to be disconnected from voice, and has a 40-second timeout. GPU decode utilization requires host/driver instrumentation.
+
+The CLI harness reads credentials from `CHOMIRACK_API_URL` and `CHOMIRACK_API_KEY`:
+
+```bash
+node scripts/app-control.cjs workers
+node scripts/app-control.cjs commands
+node scripts/app-control.cjs capture one '{"durationSec":60,"sampleMs":250}' > capture.json
+node scripts/app-control.cjs benchmark one '{"itemId":"JELLYFIN_ITEM_ID","durationSec":10}'
+node scripts/app-control.cjs action one '{"operation":"set-video-quality","height":1080,"bitrateKbps":8000}'
+```
+
+Run capture while the test content is playing. The capture command waits for completion, prints the recorded metrics and events, and stops the same capture if necessary. Use a dedicated test worker/channel for actions that change playback.

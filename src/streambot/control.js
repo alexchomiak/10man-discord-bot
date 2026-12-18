@@ -91,6 +91,15 @@ class StreamControl {
     const guildId = payload.guildId || this.config.guildId;
     const channelId = payload.channelId || this.config.streamChannelId;
     switch (operation) {
+      case 'diagnostics-start': return this.streamManager.appDiagnostics.start(payload);
+      case 'diagnostics-stop': return this.streamManager.appDiagnostics.stop();
+      case 'diagnostics-read': return this.streamManager.appDiagnostics.read();
+      case 'diagnostics-benchmark': {
+        if (!isJellyfinId(payload.itemId) || !this.jellyfinCatalog.enabled) return { ok: false, message: 'Provide a Jellyfin movie or episode ID.' };
+        const item = await this.jellyfinCatalog.item(payload.itemId);
+        if (!['Movie', 'Episode'].includes(item.type)) return { ok: false, message: 'Select a playable item.' };
+        return this.streamManager.benchmarkJellyfin(this.jellyfinCatalog.downloadUrl(item.id), payload);
+      }
       case 'ping': return this._result(true, M.PONG);
       case 'list-channels': return this.channelDiscovery.list(payload);
       case 'operator-channels': return this._operatorChannels(payload);
