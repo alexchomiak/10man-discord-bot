@@ -54,14 +54,69 @@ function createAdminTools({ getClient, userId, guildId, guildIds = [guildId] }) 
   }
   const roleData = role => ({ id: role.id, name: role.name, color: role.color, hoist: role.hoist, mentionable: role.mentionable, permissions: role.permissions.toArray(), position: role.position, managed: role.managed });
   const channelData = c => ({ id: c.id, name: c.name, type: c.type, parentId: c.parentId });
-  const operation = (toolName, description, properties, required, handler, readOnly = false) => ({ name: toolName, description, inputSchema: schema(properties, required), annotations: readOnly ? { readOnlyHint: true } : write, handler });
+  const operation = (toolName, description, properties, required, handler, readOnly = false, constraints = {}) => ({ name: toolName, description, inputSchema: { ...schema(properties, required), ...constraints }, annotations: readOnly ? { readOnlyHint: true } : write, handler });
+  // Discord stores raw positions and uses snowflake age to break ties. Sort
+  // the fresh REST response rather than relying on the guild's role cache.
+  const orderedRoles = roles => [...roles.values()].sort((a, b) =>
+    (a.rawPosition ?? a.position) - (b.rawPosition ?? b.position) ||
+    (BigInt(a.id) > BigInt(b.id) ? -1 : BigInt(a.id) < BigInt(b.id) ? 1 : 0));
   const roleFields = { name, color: { type: 'integer', minimum: 0, maximum: 16777215 }, hoist: { type: 'boolean' }, mentionable: { type: 'boolean' }, permissions };
   const channelFields = { name, parentId: id, topic: { type: 'string', maxLength: 1024 }, nsfw: { type: 'boolean' }, userLimit: { type: 'integer', minimum: 0, maximum: 99 } };
   return [
+    operation('search-members', 'Find guild members by username or server nickname prefix, including members outside voice. Returns matching identities for explicit selection.', { query: { type: 'string', minLength: 1, maxLength: 100 }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, ['guildId', 'query'], async args => {
+      const ctx = await context(args.guildId);
+      const query = args.query?.trim();
+      if (!query) fail('Provide a member name to search.');
+      const matches = await ctx.guild.members.search({ query, limit: args.limit ?? 20, cache: false });
+      return { members: [...matches.values()].map(member => ({ userId: member.id, username: member.user.username,
+        displayName: member.displayName, nickname: member.nickname ?? null, bot: member.user.bot === true })) };
+    }, true),
     operation('list-roles', 'List roles in the selected server.', {}, [], async args => {
       const ctx = await context(args.guildId); requirePermission(ctx, P.ManageRoles);
       return { roles: [...(await ctx.guild.roles.fetch()).values()].map(roleData) };
     }, true),
+    operation('move-role', 'Move an existing unmanaged role immediately above or below exactly one anchor in the selected server. Preserves the relative order of all other roles.', { roleId: id, aboveRoleId: id, belowRoleId: id }, ['guildId', 'roleId'], async args => {
+      if ((args.aboveRoleId === undefined) === (args.belowRoleId === undefined)) fail('Provide exactly one of aboveRoleId or belowRoleId.');
+      const ctx = await context(args.guildId);
+      const roles = await ctx.guild.roles.fetch();
+      requirePermission(ctx, P.ManageRoles);
+      const target = roles.get(args.roleId);
+      const anchor = roles.get(args.aboveRoleId ?? args.belowRoleId);
+      if (!target || !anchor || target.guild?.id !== ctx.guild.id || anchor.guild?.id !== ctx.guild.id) fail('Both roles must belong to the selected server.');
+      if (target.id === anchor.id) fail('Choose an anchor different from the target role.');
+      if (anchor.id === ctx.guild.id) fail('Choose an anchor other than @everyone.');
+      below(ctx, target);
+      for (const principal of [ctx.actor, ctx.bot]) if (!principal.permissions.has(target.permissions)) fail('You and the bot must hold every permission in the existing role.');
+      const original = orderedRoles(roles);
+      if (original[0]?.id !== ctx.guild.id) fail('Discord returned an unexpected role hierarchy. Try again shortly.');
+      const desired = original.filter(role => role.id !== target.id);
+      const destination = desired.findIndex(role => role.id === anchor.id) + Number(args.aboveRoleId !== undefined);
+      desired.splice(destination, 0, target);
+      const from = original.findIndex(role => role.id === target.id);
+      const ceiling = Math.min(original.findIndex(role => role.id === ctx.bot.roles.highest.id),
+        ctx.actor.id === ctx.guild.ownerId ? original.length : original.findIndex(role => role.id === ctx.actor.roles.highest.id));
+      if (destination < 1 || from >= ceiling || destination >= ceiling) fail('Destination must be above @everyone and below both your and the bot’s highest roles.');
+      if (from !== destination) {
+        // Only the target changes relative order. Reassign positions in the
+        // affected interval so intervening roles shift without swapping order.
+        let start = Math.min(from, destination);
+        let end = Math.max(from, destination);
+        const positionOf = role => role.rawPosition ?? role.position;
+        // Expand across tied positions when necessary. Keep the entire batch
+        // strictly between its unchanged neighbors and below the ceiling.
+        const hasRoom = () => positionOf(original[end + 1]) - positionOf(original[start - 1]) - 1 >= end - start + 1;
+        while (!hasRoom() && end + 1 < ceiling) end++;
+        while (!hasRoom() && start > 1) start--;
+        if (!hasRoom()) fail('The move cannot be placed safely below the role hierarchy ceiling.');
+        const firstPosition = Math.min(Math.max(positionOf(original[start]), positionOf(original[start - 1]) + 1),
+          positionOf(original[end + 1]) - (end - start + 1));
+        const updates = desired.slice(start, end + 1).map((role, offset) => ({ role: role.id, position: firstPosition + offset }));
+        await ctx.guild.roles.setPositions(updates);
+      }
+      const fresh = orderedRoles(await ctx.guild.roles.fetch());
+      if (fresh.length !== desired.length || fresh.some((role, index) => role.id !== desired[index].id)) fail('Discord did not confirm the requested role order. Read list-roles before retrying.');
+      return { roleId: target.id, position: fresh.findIndex(role => role.id === target.id), anchorRoleId: anchor.id, verified: true };
+    }, false, { oneOf: [{ type: 'object', required: ['aboveRoleId'] }, { type: 'object', required: ['belowRoleId'] }] }),
     ...['create', 'edit', 'delete'].map(action => operation(`${action}-role`, `${action} an unmanaged role below your and the bot’s highest roles. Permissions are named; new roles default to no permissions.`, action === 'delete' ? { roleId: id } : { ...(action === 'edit' ? { roleId: id } : {}), ...roleFields }, action === 'create' ? ['name'] : ['roleId'], async args => {
       const ctx = await context(args.guildId); requirePermission(ctx, P.ManageRoles);
       let role;

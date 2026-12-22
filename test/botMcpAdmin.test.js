@@ -111,3 +111,144 @@ test('role and channel edits and deletions use specific Discord operations', asy
   await assert.rejects(f.run('edit-role', { roleId: 'role' }), /at least one/);
   await assert.rejects(f.run('edit-channel', { channelId: 'channel' }), /at least one/);
 });
+
+function roleMoveFixture() {
+  const f = fixture();
+  const { createControlTool } = require('../src/botMcpControl');
+  const roles = new Map();
+  const addRole = (number, name, position, extra = {}) => {
+    const id = number === 0 ? f.guildId : String(200000000000000000n + BigInt(number));
+    const role = { id, guild: f.guild, name, rawPosition: position, color: 0, hoist: false, mentionable: false,
+      managed: false, permissions: new PermissionsBitField(), get position() { return this.rawPosition; },
+      comparePositionTo(other) { return this.rawPosition - other.rawPosition || Number(BigInt(other.id) - BigInt(this.id)); }, ...extra };
+    roles.set(id, role);
+    return role;
+  };
+  const everyone = addRole(0, '@everyone', 0);
+  const unc = addRole(1, 'Unc', 1, { color: 0x1abc9c, hoist: true });
+  const bots = addRole(2, 'Stream bots', 2, { managed: true });
+  const other = addRole(3, 'Other role', 3);
+  const primary = addRole(4, 'Primary bot', 4, { managed: true });
+  const admins = addRole(5, 'Admins', 5, { permissions: new PermissionsBitField([P.Administrator]) });
+  f.actor.roles.highest = admins;
+  f.bot.roles.highest = primary;
+  f.member.roles.highest = everyone;
+  const mambo = { ...f.member, id: '300000000000000001', displayName: 'Mambo', nickname: 'Mambo', user: { username: 'mambo', bot: false }, voice: { channelId: null } };
+  const match = { ...mambo, id: '300000000000000002', displayName: 'Mambo2', nickname: null, user: { username: 'mambo2', bot: true }, voice: { channelId: 'voice' } };
+  const members = new Map([[mambo.id, mambo], [match.id, match]]);
+  const assigned = new Map([...members.keys()].map(id => [id, new Set()]));
+  for (const member of members.values()) member.roles = { highest: everyone, add: async role => assigned.get(member.id).add(role.id) };
+  f.guild.members.fetch = async ({ user }) => user === f.actor.id ? f.actor : members.get(user);
+  f.guild.members.search = async options => {
+    f.calls.push(['search', options]);
+    return new Map([...members].filter(([, m]) => [m.user.username, m.nickname].some(value => value?.toLowerCase().startsWith(options.query.toLowerCase()))).slice(0, options.limit));
+  };
+  let reads = 0;
+  f.guild.roles.fetch = async id => { reads++; return id ? roles.get(id) : new Map(roles); };
+  f.guild.roles.setPositions = async updates => {
+    f.calls.push(['positions', updates]);
+    for (const { role, position } of updates) roles.get(role).rawPosition = position;
+  };
+  const tool = createControlTool(createAdminTools({ getClient: () => f.client, userId: f.actor.id, guildId: f.guildId }));
+  const run = (command, args) => tool.handler({ command, arguments: { guildId: f.guildId, ...args } });
+  const order = () => [...roles.values()].sort((a, b) => a.comparePositionTo(b)).map(role => role.id);
+  return { ...f, run, tool, roles, everyone, unc, bots, other, primary, admins, mambo, match, assigned, order, reads: () => reads };
+}
+
+test('search-members returns ambiguous matches including members outside voice, with only identity fields', async () => {
+  const f = roleMoveFixture();
+  const result = await f.run('search-members', { query: ' Mambo ' });
+  assert.deepEqual(result.members, [
+    { userId: f.mambo.id, username: 'mambo', displayName: 'Mambo', nickname: 'Mambo', bot: false },
+    { userId: f.match.id, username: 'mambo2', displayName: 'Mambo2', nickname: null, bot: true }
+  ]);
+  assert.deepEqual(f.calls, [['search', { query: 'Mambo', limit: 20, cache: false }]]);
+  assert.equal((await f.run('search-members', { query: 'Mambo', limit: 1 })).members.length, 1);
+  assert.deepEqual(await f.run('search-members', { query: 'Missing' }), { members: [] });
+  await assert.rejects(f.run('search-members', { query: ' ' }), /member name/);
+  await assert.rejects(f.run('search-members', { query: 'Mambo', limit: 101 }), /Invalid arguments/);
+});
+
+test('move-role moves upward and downward next to an anchor and verifies read-back', async () => {
+  const f = roleMoveFixture();
+  const initial = f.order();
+  const result = await f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.bots.id });
+  assert.deepEqual(result, { roleId: f.unc.id, position: 2, anchorRoleId: f.bots.id, verified: true });
+  assert.equal(f.reads(), 2);
+  assert.deepEqual(f.order(), [f.everyone.id, f.bots.id, f.unc.id, f.other.id, f.primary.id, f.admins.id]);
+  assert.deepEqual(f.calls[0][1], [{ role: f.bots.id, position: 1 }, { role: f.unc.id, position: 2 }]);
+  await f.run('move-role', { roleId: f.unc.id, belowRoleId: f.bots.id });
+  assert.deepEqual(f.order(), initial);
+  const count = f.calls.length;
+  await f.run('move-role', { roleId: f.unc.id, belowRoleId: f.bots.id });
+  assert.equal(f.calls.length, count);
+});
+
+test('move-role rejects missing or duplicate anchors, unknown and managed roles, and hierarchy violations', async () => {
+  const f = roleMoveFixture();
+  for (const args of [{ roleId: f.unc.id }, { roleId: f.unc.id, aboveRoleId: f.bots.id, belowRoleId: f.other.id }]) {
+    await assert.rejects(f.run('move-role', args), /Invalid arguments/);
+  }
+  for (const args of [
+    { roleId: f.unc.id, aboveRoleId: f.primary.id },
+    { roleId: f.unc.id, belowRoleId: f.admins.id },
+    { roleId: f.unc.id, belowRoleId: f.everyone.id },
+    { roleId: f.unc.id, aboveRoleId: f.everyone.id },
+    { roleId: f.admins.id, aboveRoleId: f.unc.id },
+    { roleId: f.bots.id, aboveRoleId: f.unc.id },
+    { roleId: f.everyone.id, aboveRoleId: f.unc.id }
+  ]) await assert.rejects(f.run('move-role', args), /highest roles|@everyone/);
+  await assert.rejects(f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.unc.id }), /different/);
+  await assert.rejects(f.run('move-role', { roleId: f.unc.id, aboveRoleId: '999999999999999999' }), /selected server/);
+  f.other.guild = { id: '999999999999999999' };
+  await assert.rejects(f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.other.id }), /selected server/);
+  f.other.guild = f.guild;
+  f.actor.roles.highest = f.bots;
+  await assert.rejects(f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.bots.id }), /highest roles/);
+  f.actor.roles.highest = f.admins;
+  f.bot.permissions = new PermissionsBitField();
+  await assert.rejects(f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.bots.id }), /required Discord permissions/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('move-role reports failure when Discord does not confirm the new order', async () => {
+  const f = roleMoveFixture();
+  f.guild.roles.setPositions = async () => {};
+  await assert.rejects(f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.bots.id }), /did not confirm/);
+  assert.equal(f.reads(), 2);
+});
+
+test('isolated test-server fixture: reuse teal Unc, position it above streaming bots and assign only to Mambo', async () => {
+  const f = roleMoveFixture();
+  const { members } = await f.run('search-members', { query: 'Mambo' });
+  const selected = members.find(m => m.username === 'mambo' && !m.bot);
+  const { roles } = await f.run('list-roles');
+  const unc = roles.find(role => role.name === 'Unc' && role.color === 0x1abc9c);
+  assert.equal(unc.hoist, true);
+  assert.deepEqual(unc.permissions, []);
+  const move = await f.run('move-role', { roleId: unc.id, aboveRoleId: f.bots.id });
+  assert.equal(move.verified, true);
+  await f.run('assign-role', { userId: selected.userId, roleId: unc.id });
+  assert.deepEqual([...f.assigned.get(f.mambo.id)], [unc.id]);
+  assert.equal(f.assigned.get(f.match.id).size, 0);
+  const refreshed = (await f.run('list-roles')).roles;
+  assert.ok(refreshed.find(r => r.id === unc.id).position > refreshed.find(r => r.id === f.bots.id).position);
+  assert.ok(refreshed.find(r => r.id === unc.id).position < refreshed.find(r => r.id === f.admins.id).position);
+  assert.equal(refreshed.find(r => r.id === unc.id).hoist, true);
+  assert.deepEqual(refreshed.find(r => r.id === unc.id).permissions, []);
+  assert.equal(f.roles.size, roles.length);
+});
+
+test('move-role preserves the order of tied or sparse raw positions', async () => {
+  const f = roleMoveFixture();
+  f.bots.rawPosition = 3;
+  f.other.rawPosition = 3;
+  f.primary.rawPosition = 9;
+  f.admins.rawPosition = 10;
+  const before = f.order().filter(id => id !== f.unc.id);
+  const result = await f.run('move-role', { roleId: f.unc.id, aboveRoleId: f.other.id });
+  assert.equal(result.verified, true);
+  assert.deepEqual(f.order().filter(id => id !== f.unc.id), before);
+  assert.equal(f.order()[f.order().indexOf(f.other.id) + 1], f.unc.id);
+  assert.ok(f.calls[0][1].every(update => update.position < f.primary.rawPosition));
+});

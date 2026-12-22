@@ -4,6 +4,7 @@ const { PartyError } = require('./partyManager');
 const VERSION = '2025-06-18';
 function matchesSchema(value, schema) {
   if (schema.enum && !schema.enum.includes(value)) return false;
+  if (schema.oneOf && schema.oneOf.filter(branch => matchesSchema(value, branch)).length !== 1) return false;
   switch (schema.type) {
     case 'object':
       return value !== null && typeof value === 'object' && !Array.isArray(value) &&

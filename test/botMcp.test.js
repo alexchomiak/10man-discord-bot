@@ -86,7 +86,7 @@ test('configured MCP publishes exactly discord-control and its supported subcomm
   assert.deepEqual(response.result.tools.map(tool => tool.name), ['discord-control']);
   assert.deepEqual(response.result.tools[0].inputSchema.properties.command.enum, [
     'list', 'party-create', 'move', 'party-split',
-    'list-roles', 'create-role', 'edit-role', 'delete-role', 'assign-role', 'remove-role',
+    'search-members', 'list-roles', 'move-role', 'create-role', 'edit-role', 'delete-role', 'assign-role', 'remove-role',
     'list-channels', 'create-channel', 'edit-channel', 'delete-channel', 'send-message', 'set-bot-nickname',
     'join', 'pause', 'resume', 'skip', 'stop', 'play', 'queue', 'queue-list', 'queue-reorder', 'queue-remove', 'set-music-mode', 'jellyfin-search', 'queue-jellyfin', 'list-stream-workers', 'list-stream-schedules',
     'schedule-stream', 'cancel-stream-schedule', 'sharetv-create-link', 'sharetv-schedule-hint', 'sharetv-catalog'
