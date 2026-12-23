@@ -8,6 +8,7 @@ RUN printf '%s\n' 'path-exclude=/usr/share/man/*' 'path-exclude=/usr/share/doc/*
  && useradd -m -u 1000 dot && install -d -m 700 -o dot -g dot /profile
 # CPU-only display. Omit Mesa DRI and LLVM in the final flattened filesystem.
 RUN rm -rf /usr/lib/chromium/libVkLayer_khronos_validation.so /usr/lib/chromium/libVkICD_mock_icd.so /usr/lib/*/dri /usr/lib/*/libgallium* /usr/lib/*/libLLVM* /usr/lib/*/libz3.so* \
+ && apt-get update && apt-get install -y --no-install-recommends xclip xdotool && rm -rf /var/lib/apt/lists/* \
  && install -d -m 1777 /tmp/.X11-unix && install -d -m 700 -o dot -g dot /tmp/dot-runtime
 FROM scratch
 LABEL io.chomirack.sidecar.description="Dot browser, call controls and two-way audio relay"

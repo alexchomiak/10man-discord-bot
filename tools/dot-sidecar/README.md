@@ -136,6 +136,17 @@ Use a private voice channel for private conversations. A Discord disconnect
 or owner changing channels requests hang-up. Existing MCP leave requires
 separate configuration and has not been live-tested with this adapter.
 
+## Owner chat mentions
+
+The supervised adapter accepts an explicit mention from DOT_OWNER_ID in DOT_GUILD_ID.
+It submits only the question and reply instructions via bearer-authenticated POST /api/chat.
+The desktop must be closed and the editor empty, with no call in progress. The sidecar
+uses its own X clipboard and returns a submission receipt. It does not scrape replies.
+The model needs access to Discord MCP and must call send-message with the supplied
+channelId and replyToMessageId within five minutes. A reply ID can only be used once
+in its original channel. Ordinary send-message posts can omit the ID. Replies are
+public. Consider what the signed-in Dot knows before using it in a shared channel.
+
 ## Local checks
 
 Run `node --test tools/dot-sidecar/discord.test.cjs` from the project root.

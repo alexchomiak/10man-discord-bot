@@ -1,6 +1,6 @@
 'use strict';
 // Optional client. Run with the main project's dependencies, outside the browser.
-const { Client, GatewayIntentBits } = require('discord.js');
+const { Client, GatewayIntentBits, PermissionFlagsBits: P } = require('discord.js');
 const { joinVoiceChannel, entersState, VoiceConnectionStatus, createAudioResource,
   createAudioPlayer, StreamType } = require('@discordjs/voice');
 const Opus = require('opusscript');
@@ -47,21 +47,43 @@ function relay(connection, socket, ownerId, stop) {
   };
 }
 
+class DotStartupError extends Error {}
+
+function startupMessage(error, stage) {
+  // Never log raw SDK errors or URL parse errors, which can contain credentials.
+  if (error instanceof DotStartupError) return error.message;
+  if (stage === 'login' && (error?.code === 'TokenInvalid' || error?.status === 401)) {
+    return 'Discord rejected DOT_BOT_TOKEN. Use the dedicated application bot token.';
+  }
+  const code = error?.cause?.code ?? error?.code;
+  const safe = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT',
+    'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'CERT_HAS_EXPIRED'].includes(code);
+  const status = Number.isInteger(error?.status) ? ' HTTP ' + error.status : '';
+  return 'Dot Discord ' + stage + ' failed.' + (safe ? ' Network error ' + code : status);
+}
+
 function configure(env) {
   const { DOT_OWNER_ID: owner, DOT_GUILD_ID: guildId, DOT_BOT_TOKEN: token,
     DOT_API_KEY: key, DOT_URL = 'http://127.0.0.1:8787', DOT_DISCORD_USER_ID: botId } = env;
-  if (!token || !/^[!-~]{32,}$/.test(key || '') ||
-      ![owner, guildId].every(id => /^\d{17,20}$/.test(id))) throw Error('Missing Dot configuration.');
-  const url = new URL(DOT_URL);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
-      url.pathname !== '/' || url.search || url.hash) throw Error('Invalid DOT_URL.');
+  if (!token?.trim()) throw new DotStartupError('DOT_BOT_TOKEN is missing.');
+  if (!/^[!-~]{32,}$/.test(key || '')) {
+    throw new DotStartupError('DOT_API_KEY must contain at least 32 printable ASCII characters without spaces.');
+  }
+  for (const [name, id] of Object.entries({ DOT_OWNER_ID: owner, DOT_GUILD_ID: guildId })) {
+    if (!/^\d{17,20}$/.test(id)) throw new DotStartupError(name + ' must be a 17–20 digit Discord ID.');
+  }
+  const url = URL.canParse(DOT_URL) ? new URL(DOT_URL) : null;
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== '/' || url.search || url.hash) {
+    throw new DotStartupError('DOT_URL must be an HTTP(S) origin, e.g. http://Drafty-Sidecar:8787');
+  }
   return { owner, guildId, token, key, base: url.origin, botId };
 }
 
 async function connect(bot, { owner, guildId, key, base, botId }, join = joinVoiceChannel) {
-  if (botId && botId !== bot.user.id) throw Error('DOT_DISCORD_USER_ID mismatch.');
+  if (botId && botId !== bot.user.id) throw new DotStartupError('DOT_DISCORD_USER_ID mismatch.');
   const target = bot.guilds.cache.get(guildId);
-  if (!target) throw Error('Dedicated bot is missing from DOT_GUILD_ID.');
+  if (!target) throw new DotStartupError('Dedicated bot is missing from DOT_GUILD_ID.');
   for (const name of ['bubbles-join', 'bubbles-leave']) {
     await target.commands.create({ name, description: name === 'bubbles-join' ? 'Call Dot in my voice channel' : 'End the Dot call' });
   }
@@ -151,10 +173,77 @@ async function connect(bot, { owner, guildId, key, base, botId }, join = joinVoi
   return leave;
 }
 
+function attachChat(bot, { owner, guildId, key, base }, ipc = process, post = fetch) {
+  const pending = new Map();
+  let busy = false;
+  const silent = { parse: [], repliedUser: false };
+  const mention = new RegExp(`<@!?${bot.user.id}>`);
+  const canPost = (channel, member, embeds = false) => {
+    const required = [P.ViewChannel, channel.isThread?.() ? P.SendMessagesInThreads : P.SendMessages];
+    if (embeds) required.push(P.EmbedLinks);
+    return channel.permissionsFor(member)?.has(required);
+  };
+  async function receive(message) {
+    if (message.guildId !== guildId || message.author.id !== owner || message.author.bot ||
+        message.webhookId || !message.mentions.users.has(bot.user.id) || !mention.test(message.content) ||
+        !canPost(message.channel, message.guild.members.me)) return;
+    const question = message.content.replace(mention, '').trim().replace(/\s+/g, ' ');
+    if (!question) return;
+    const notify = content => message.reply({ content, allowedMentions: silent });
+    if (busy) return notify('I’m still submitting your previous question. Try again shortly.');
+    busy = true;
+    const prompt = question + ' [Public Discord reply. Use discord-control command send-message with guildId ' +
+      guildId + ', channelId ' + message.channelId + ', replyToMessageId ' + message.id +
+      ' and content. Keep private context out of your answer.] !!IMPORTANT: Send response with send-message MCP!!';
+    const timer = setTimeout(() => pending.delete(message.id), 300000);
+    timer.unref();
+    pending.set(message.id, { channelId: message.channelId, timer });
+    try {
+      void message.channel.sendTyping().catch(() => {});
+      const response = await post(new URL('/api/chat', base), {
+        method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: prompt, signal: AbortSignal.timeout(23000), redirect: 'error'
+      });
+      if (!response.ok || !(await response.json()).submitted) throw Error();
+    } catch {
+      clearTimeout(timer);
+      if (pending.delete(message.id)) await notify('Could not confirm submission. Close the Dot desktop and check for an active call or draft.');
+    } finally { busy = false; }
+  }
+  async function send({ guildId: server, userId, channelId, replyToMessageId, payload }) {
+    const guild = bot.guilds.cache.get(server);
+    if (!guild?.available || userId !== owner) throw Error();
+    const channel = await guild.channels.fetch(channelId);
+    const actor = await guild.members.fetch({ user: owner, force: true });
+    const me = await guild.members.fetchMe({ force: true });
+    if (channel?.guildId !== server || typeof channel.send !== 'function' ||
+        ![actor, me].every(member => canPost(channel, member, payload.embeds?.length))) throw Error();
+    const options = { ...payload, allowedMentions: silent };
+    if (replyToMessageId) {
+      const request = pending.get(replyToMessageId);
+      if (server !== guildId || request?.channelId !== channelId) throw Error();
+      clearTimeout(request.timer);
+      pending.delete(replyToMessageId);
+      options.reply = { messageReference: replyToMessageId, failIfNotExists: true };
+    }
+    return (await channel.send(options)).id;
+  }
+  bot.on('messageCreate', message => {
+    receive(message).catch(() => console.warn('Dot mention handling failed.'));
+  });
+  ipc.on('message', packet => {
+    if (packet?.type !== 'dot:send') return;
+    const result = messageId => {
+      if (ipc.connected) ipc.send({ type: 'dot:result', id: packet.id, messageId }, () => {});
+    };
+    send(packet.data).then(result, () => result(null));
+  });
+}
+
 async function main() {
   require('../../src/processHeartbeat');
   const config = configure(process.env);
-  const bot = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+  const bot = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessages] });
   let leave;
   for (const signal of ['SIGINT','SIGTERM','disconnect']) process.once(signal, async () => {
     await leave?.();
@@ -165,17 +254,18 @@ async function main() {
   bot.once('clientReady', () => {
     connect(bot, config).then(stop => {
       leave = stop;
+      attachChat(bot, config);
       console.log('Dot voice client ready.');
-    }).catch(() => {
-      console.error('Check Dot guild membership, bot ID and application commands.');
+    }).catch(error => {
+      console.error(startupMessage(error, 'command registration'));
       process.exit(1);
     });
   });
   await bot.login(config.token);
 }
 
-module.exports = { relay, configure, connect };
-if (require.main === module) main().catch(() => {
-  console.error('Check Dot bot token, owner, guild, API key and URL.');
+module.exports = { relay, configure, connect, startupMessage, attachChat };
+if (require.main === module) main().catch(error => {
+  console.error(startupMessage(error, 'login'));
   process.exit(1);
 });

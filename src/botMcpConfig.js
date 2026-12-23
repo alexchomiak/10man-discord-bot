@@ -124,7 +124,8 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
   }
   const tool = createControlTool([
       ...createVoiceTools({ getClient, partyManager, guildIds: [guildId], userId, dotId: controlOnly ? undefined : env.DOT_DISCORD_USER_ID }),
-      ...createAdminTools(discordAdmin),
+      ...createAdminTools({ ...discordAdmin,
+        sendDot: !controlOnly && env.DOT_ENABLED === 'true' ? require('./dotMessages').createDotSender() : undefined }),
       createNicknameTool(discordAdmin),
       ...createScheduleTools({ broker, schedules, allowedGuildIds: streamingGuildIds, scheduleGuildId: guildId, listWorkerChannels: workerChannels, currentVoice, voiceGuard: async (workerId, selectedGuildId, channelId, requestContext) => {
         const channels = await workerChannels(workerId, requestContext);

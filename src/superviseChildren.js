@@ -30,7 +30,12 @@ function superviseChildren(specs, { label = 'supervisor', baseDelayMs = 1000, ma
     state.child = child;
     let lastPong = Date.now();
     let terminationReason = 'child-exit';
-    child.on('message', message => { if (message === 'supervisor:pong') lastPong = Date.now(); });
+    child.on('message', message => {
+      if (message === 'supervisor:pong') lastPong = Date.now();
+      else if (spec.messageRole && state.child === child && !stopping) {
+        require('./dotMessages').routeDotMessage(states, spec.messageRole, message);
+      }
+    });
     state.heartbeat = setInterval(() => {
       if (Date.now() - lastPong > heartbeatTimeoutMs) {
         terminationReason = 'heartbeat-timeout';

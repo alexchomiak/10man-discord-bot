@@ -252,3 +252,68 @@ test('move-role preserves the order of tied or sparse raw positions', async () =
   assert.equal(f.order()[f.order().indexOf(f.other.id) + 1], f.unc.id);
   assert.ok(f.calls[0][1].every(update => update.position < f.primary.rawPosition));
 });
+
+function moderation() {
+  const f = fixture();
+  f.member.id = '123456789012345679';
+  f.actor.permissions.add(P.ManageNicknames, P.MoveMembers);
+  f.member.setNickname = async nickname => { f.calls.push(nickname); return { nickname }; };
+  f.member.voice = { channel: f.channel, channelId: f.channel.id, disconnect: async () => f.calls.push('disconnect') };
+  const tool = require('../src/botMcpControl').createControlTool(createAdminTools({
+    getClient: () => f.client, userId: f.actor.id, guildId: f.guildId
+  }));
+  f.command = (command, args) => tool.handler({ command, arguments: { userId: f.member.id, ...args } });
+  return f;
+}
+
+test('member nickname requires permission, rank and explicit valid nickname including reset', async () => {
+  const f = moderation();
+  const rename = nickname => f.command('set-member-nickname', { nickname });
+  assert.equal((await rename(' Mambo ')).nickname, 'Mambo');
+  f.member.nickname = 'Mambo';
+  assert.equal((await rename('')).nickname, null);
+  await assert.rejects(rename('x'.repeat(33)), /Invalid arguments/);
+  await assert.rejects(rename('  '), /name/);
+  f.member.roles.highest.position = 8;
+  await assert.rejects(rename('Test'), /below/);
+  f.bot.permissions = new PermissionsBitField();
+  await assert.rejects(rename('Test'), /permissions/);
+  assert.deepEqual(f.calls, ['Mambo', null]);
+});
+
+test('disconnect is scoped to server, channel, connected member and both permissions', async () => {
+  const f = moderation();
+  const disconnect = args => f.command('disconnect-member', args);
+  await assert.rejects(disconnect({ guildId: '555555555555555555' }), /configured servers/);
+  await assert.rejects(disconnect({ sourceChannelId: '666666666666666666' }), /expected voice/);
+  f.actor.permissions = new PermissionsBitField([P.ViewChannel]);
+  await assert.rejects(disconnect(), /permissions/);
+  f.actor.permissions.add(P.MoveMembers);
+  assert.equal((await disconnect()).disconnected, true);
+  f.member.voice.channelId = null;
+  assert.equal((await disconnect()).noOp, true);
+  assert.deepEqual(f.calls, ['disconnect']);
+});
+
+test('primary bot sends rich embeds without pings, validates limits and Embed Links', async () => {
+  const f = moderation();
+  const tool = require('../src/botMcpControl').createControlTool(createAdminTools({
+    getClient: () => f.client, userId: f.actor.id, guildId: f.guildId
+  }));
+  const send = (embeds, content) => tool.handler({ command: 'send-message', arguments: {
+    channelId: f.guildId, embeds, ...(content ? { content } : {})
+  } });
+  const image = { url: 'https://example.com/img.jpg' };
+  const rich = { title: 'Game night', description: 'Details', url: image.url, image, thumbnail: image,
+    author: { name: 'Host', icon_url: image.url }, footer: { text: 'See you there' },
+    timestamp: new Date().toISOString(), color: 123, fields: [{ name: 'Time', value: '8 PM', inline: true }] };
+  await assert.rejects(send([rich]), /permissions/);
+  f.actor.permissions.add(P.EmbedLinks);
+  await send([rich]);
+  await send([rich], '@everyone');
+  assert.deepEqual(f.calls[0][1], { embeds: [rich], allowedMentions: { parse: [], repliedUser: false } });
+  assert.equal(f.calls[1][1].content, '@everyone');
+  for (const embeds of [[], [{}], [{ image: { url: 'file:///etc/passwd' } }], [{ title: 'a', timestamp: 'bad' }],
+    [{ description: 'a'.repeat(4000) }, { description: 'b'.repeat(3000) }]]) await assert.rejects(send(embeds));
+  assert.equal(f.calls.length, 2);
+});

@@ -7,9 +7,22 @@ const name = { type: 'string', minLength: 1, maxLength: 100 };
 const permissionNames = Object.keys(P);
 const permissions = { type: 'array', items: { type: 'string', enum: permissionNames }, uniqueItems: true };
 const write = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
+const object = (properties, ...required) => ({ type: 'object', properties, required, additionalProperties: false });
+const url = { ...text(2048), pattern: '^https?://[^\\s]+$' };
+const image = object({ url }, 'url');
+const embed = object({
+  title: text(256), description: text(4096), url, color: { type: 'integer', minimum: 0, maximum: 0xffffff },
+  timestamp: text(40), image, thumbnail: image,
+  author: object({ name: text(256), url, icon_url: url }, 'name'),
+  footer: object({ text: text(2048), icon_url: url }, 'text'),
+  fields: { type: 'array', minItems: 1, maxItems: 25,
+    items: object({ name: text(256), value: text(1024), inline: { type: 'boolean' } }, 'name', 'value') }
+});
+const messageFields = { channelId: id, content: text(2000), embeds: { type: 'array', minItems: 1, maxItems: 10, items: embed } };
 const channelTypes = { text: ChannelType.GuildText, voice: ChannelType.GuildVoice, category: ChannelType.GuildCategory };
 
-function createAdminTools({ getClient, userId, guildId, guildIds = [guildId] }) {
+function createAdminTools({ getClient, userId, guildId, guildIds = [guildId], sendDot }) {
   const schema = (properties, required = []) => ({ type: 'object', properties: { guildId: id, ...properties }, required, additionalProperties: false });
   const fail = message => { throw new PartyError(message); };
   async function context(requested = guildId) {
@@ -30,6 +43,9 @@ function createAdminTools({ getClient, userId, guildId, guildIds = [guildId] }) 
   }
   function below(ctx, role) {
     if (!role || role.id === ctx.guild.id || role.managed || role.comparePositionTo(ctx.bot.roles.highest) >= 0 || (ctx.actor.id !== ctx.guild.ownerId && role.comparePositionTo(ctx.actor.roles.highest) >= 0)) fail('Role must be unmanaged and below both your and the bot’s highest roles.');
+  }
+  function checkMemberRank(ctx, member) {
+    if (member.id === ctx.guild.ownerId || member.roles.highest.comparePositionTo(ctx.bot.roles.highest) >= 0 || (ctx.actor.id !== ctx.guild.ownerId && member.roles.highest.comparePositionTo(ctx.actor.roles.highest) >= 0)) fail('Member must be below both your and the bot’s highest roles.');
   }
   function permittedBits(ctx, names) {
     if (!Array.isArray(names) || names.some(key => !permissionNames.includes(key))) fail('Use supported named Discord permissions.');
@@ -71,6 +87,31 @@ function createAdminTools({ getClient, userId, guildId, guildIds = [guildId] }) 
       return { members: [...matches.values()].map(member => ({ userId: member.id, username: member.user.username,
         displayName: member.displayName, nickname: member.nickname ?? null, bot: member.user.bot === true })) };
     }, true),
+    operation('set-member-nickname', 'Change a member nickname or reset it with an empty string.',
+      { userId: id, nickname: { type: 'string', maxLength: 32 } }, ['userId', 'nickname'], async args => {
+        const ctx = await context(args.guildId);
+        requirePermission(ctx, P.ManageNicknames);
+        const nickname = args.nickname === '' ? null : cleanName(args.nickname);
+        const member = await ctx.guild.members.fetch({ user: args.userId, force: true });
+        checkMemberRank(ctx, member);
+        if ((member.nickname ?? null) === nickname) return { userId: member.id, nickname, noOp: true };
+        const updated = await member.setNickname(nickname, 'MCP member nickname');
+        return { userId: member.id, nickname: updated.nickname ?? null };
+      }),
+    operation('disconnect-member', 'Disconnect a member from server voice. Optionally require a specific source channel.',
+      { userId: id, sourceChannelId: id }, ['userId'], async args => {
+        const ctx = await context(args.guildId);
+        const member = await ctx.guild.members.fetch({ user: args.userId, force: true });
+        const voice = member.voice;
+        if (!voice.channelId) return { userId: member.id, disconnected: false, noOp: true };
+        const source = voice.channel;
+        if (!source || source.guild.id !== ctx.guild.id || (args.sourceChannelId && args.sourceChannelId !== source.id)) {
+          fail('Member is no longer in the expected voice channel.');
+        }
+        requirePermission(ctx, [P.ViewChannel, P.MoveMembers], source);
+        await voice.disconnect('MCP voice disconnect');
+        return { userId: member.id, channelId: source.id, disconnected: true };
+      }),
     operation('list-roles', 'List roles in the selected server.', {}, [], async args => {
       const ctx = await context(args.guildId); requirePermission(ctx, P.ManageRoles);
       return { roles: [...(await ctx.guild.roles.fetch()).values()].map(roleData) };
@@ -135,7 +176,7 @@ function createAdminTools({ getClient, userId, guildId, guildIds = [guildId] }) 
       const ctx = await context(args.guildId); requirePermission(ctx, P.ManageRoles);
       const role = await ctx.guild.roles.fetch(args.roleId, { force: true }); below(ctx, role);
       const member = await ctx.guild.members.fetch({ user: args.userId, force: true });
-      if (member.id === ctx.guild.ownerId || member.roles.highest.comparePositionTo(ctx.bot.roles.highest) >= 0 || (ctx.actor.id !== ctx.guild.ownerId && member.roles.highest.comparePositionTo(ctx.actor.roles.highest) >= 0)) fail('Member must be below both your and the bot’s highest roles.');
+      checkMemberRank(ctx, member);
       if (action === 'assign') for (const principal of [ctx.actor, ctx.bot]) if (!principal.permissions.has(role.permissions)) fail('You and the bot must hold every permission in the assigned role.');
       await member.roles[action === 'assign' ? 'add' : 'remove'](role, 'MCP administration');
       return { userId: member.id, roleId: role.id, assigned: action === 'assign' };
@@ -168,13 +209,34 @@ function createAdminTools({ getClient, userId, guildId, guildIds = [guildId] }) 
       const result = action === 'create' ? await ctx.guild.channels.create(options) : await target.edit(options);
       return { channel: channelData(result) };
     })),
-    operation('send-message', 'Post a message as the primary bot in a visible selected server text channel. Mentions do not notify anyone.', { channelId: id, content: { type: 'string', minLength: 1, maxLength: 2000 } }, ['channelId', 'content'], async args => {
+    operation('send-message', 'Post text and/or rich embeds without pings.', sendDot ? { ...messageFields, replyToMessageId: id } : messageFields, ['channelId'], async args => {
       const ctx = await context(args.guildId);
+      if (!args.content?.trim() && !args.embeds) fail('Provide content or embeds.');
+      const payload = { allowedMentions: { parse: [], repliedUser: false } };
+      if (args.content?.trim()) payload.content = args.content;
+      if (args.embeds) {
+        let total = 0;
+        for (const item of args.embeds) {
+          const parts = [item.title, item.description, item.author?.name, item.footer?.text,
+            ...(item.fields || []).flatMap(field => [field.name, field.value])].filter(value => value !== undefined);
+          if ((!parts.length && !item.image && !item.thumbnail) || parts.some(value => !value.trim())) fail('Provide visible embed content.');
+          total += parts.reduce((sum, value) => sum + value.length, 0);
+          if (total > 6000) fail('Combined embed text exceeds 6000 characters.');
+          if (item.timestamp && (!/^\d{4}-\d\d-\d\dT/.test(item.timestamp) || !Number.isFinite(Date.parse(item.timestamp)))) fail('Provide an ISO timestamp.');
+          for (const link of [item.url, item.author?.url, item.author?.icon_url, item.footer?.icon_url, item.image?.url, item.thumbnail?.url]) {
+            if (link && (!URL.canParse(link) || new URL(link).username || new URL(link).password)) fail('Invalid embed URL.');
+          }
+        }
+        payload.embeds = args.embeds;
+      }
+      if (sendDot) return sendDot({ guildId: ctx.guild.id, userId: ctx.actor.id,
+        channelId: args.channelId, replyToMessageId: args.replyToMessageId, payload });
       const target = await ctx.guild.channels.fetch(args.channelId);
-      if (!target || target.guild?.id !== ctx.guild.id || target.type !== ChannelType.GuildText) fail('Choose a selected server text channel.');
-      requirePermission(ctx, [P.ViewChannel, P.SendMessages], target);
-      if (typeof args.content !== 'string' || !args.content.trim() || args.content.length > 2000) fail('Message content must contain 1–2000 characters.');
-      const message = await target.send({ content: args.content, allowedMentions: { parse: [], repliedUser: false } });
+      if (!target || target.guild?.id !== ctx.guild.id || typeof target.send !== 'function') fail('Choose a selected server text channel.');
+      const permissions = [P.ViewChannel, target.isThread?.() ? P.SendMessagesInThreads : P.SendMessages];
+      if (args.embeds) permissions.push(P.EmbedLinks);
+      requirePermission(ctx, permissions, target);
+      const message = await target.send(payload);
       return { messageId: message.id, channelId: target.id };
     })
   ];

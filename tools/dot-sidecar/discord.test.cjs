@@ -25,7 +25,7 @@ test('subscribes only to owner and converts both audio directions', async () => 
   } finally {close();opus.delete();}
 });
 
-const { connect, configure } = require('./discord.cjs');
+const { connect, configure, startupMessage } = require('./discord.cjs');
 const { processSpecs } = require('../../src/processSupervisor');
 const { setTimeout: wait } = require('node:timers/promises');
 const env = {
@@ -52,6 +52,17 @@ test('Dot is opt-in, independent of workers and uses isolated credentials', () =
   for (const change of [{ DOT_OWNER_ID: '' }, { DOT_API_KEY: 'short' }, { DOT_URL: 'http://user@host' }]) {
     assert.throws(() => configure({ ...env, ...change }));
   }
+});
+
+test('startup failures identify the setting or login stage without exposing secrets', () => {
+  for (const name of ['DOT_OWNER_ID', 'DOT_GUILD_ID', 'DOT_BOT_TOKEN', 'DOT_API_KEY', 'DOT_URL']) {
+    assert.throws(() => configure({ ...env, [name]: '' }), new RegExp(name));
+  }
+  assert.throws(() => configure({ ...env, DOT_URL: 'invalid-secret' }), error =>
+    startupMessage(error, 'login').includes('DOT_URL') && !error.message.includes('invalid-secret'));
+  assert.match(startupMessage({ code: 'TokenInvalid' }, 'login'), /rejected DOT_BOT_TOKEN/);
+  assert.match(startupMessage({ cause: { code: 'ENOTFOUND' } }, 'login'), /ENOTFOUND/);
+  assert.equal(startupMessage(new Error('private token'), 'login'), 'Dot Discord login failed.');
 });
 
 async function fixture(config) {
@@ -145,4 +156,55 @@ test('Discord adapter through disposable Chromium and PulseAudio', {
     await f.leave();
     assert.deepEqual(await status(), { state: 'idle', owned: false, relay: false });
   }
+});
+
+test('owner mention goes to Dot and MCP sends a scoped single-use reply as Bubbles', async () => {
+  const { createDotSender, routeDotMessage } = require('../../src/dotMessages');
+  const { createAdminTools } = require('../../src/botMcpAdmin');
+  const { createControlTool } = require('../../src/botMcpControl');
+  const { attachChat } = require('./discord.cjs');
+  const config = configure(env);
+  const { guildId, owner } = config;
+  const channelId = '333333333333333333', id = '444444444444444444';
+  const sent = [], prompts = [];
+  const actor = { id: owner }, me = { id: '555555555555555555' };
+  let allowed = true;
+  const channel = { guildId, sendTyping: async () => {}, permissionsFor: () => ({ has: () => allowed }),
+    send: async options => { sent.push(options); return { id: 'sent' }; } };
+  const guild = { id: guildId, available: true, members: { me, fetch: async () => actor, fetchMe: async () => me },
+    channels: { fetch: async () => channel } };
+  const bot = Object.assign(new EventEmitter(), { user: me, guilds: { cache: new Map([[guildId, guild]]) } });
+  const states = ['admin', 'dot'].map(messageRole => {
+    const child = Object.assign(new EventEmitter(), { connected: true, send: packet => child.emit('message', packet) });
+    return { child, spec: { messageRole } };
+  });
+  const ipc = index => {
+    const port = states[index].child;
+    return { connected: true, on: port.on.bind(port), send: packet => routeDotMessage(states, states[index].spec.messageRole, packet) };
+  };
+  attachChat(bot, config, ipc(1), async (_, options) => {
+    prompts.push(options.body);
+    return { ok: true, json: async () => ({ submitted: true }) };
+  });
+  const msg = { guildId, guild, channel, channelId, author: actor, id, content: '<@' + me.id + '> hello',
+    mentions: { users: new Set([me.id]) } };
+  for (const change of [{ guildId: 'other' }, { author: { id: 'other' } }, { content: 'not a mention' },
+    { webhookId: 'hook' }, { author: { id: owner, bot: true } }, {}]) bot.emit('messageCreate', { ...msg, ...change });
+  await wait(5);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].endsWith('!!IMPORTANT: Send response with send-message MCP!!'));
+  assert.ok(prompts[0].includes(id) && prompts[0].includes(channelId));
+  const primary = { isReady: () => true, guilds: { cache: new Map([[guildId, { ...guild, channels: {} }]]) } };
+  const tool = createControlTool(createAdminTools({ getClient: () => primary, guildId, userId: owner, sendDot: createDotSender(ipc(0)) }));
+  const post = args => tool.handler({ command: 'send-message', arguments: { channelId, content: 'hey', ...args } });
+  await assert.rejects(post({ channelId: guildId, replyToMessageId: id }), /delivery/);
+  await post({ replyToMessageId: id });
+  assert.equal(sent[0].reply.messageReference, id);
+  assert.deepEqual(sent[0].allowedMentions.parse, []);
+  await assert.rejects(post({ replyToMessageId: id }), /delivery/);
+  await post({ embeds: [{ title: 'Embed' }] });
+  assert.equal(sent[1].embeds[0].title, 'Embed');
+  allowed = false;
+  await assert.rejects(post({}), /delivery/);
+  assert.equal(sent.length, 2);
 });

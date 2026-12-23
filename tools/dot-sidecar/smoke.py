@@ -12,6 +12,11 @@ async def main():
         assert (await s.get('/api/status')).status == 401
         headers = {'Authorization':'Bearer ' + os.environ['DOT_API_KEY']}
         assert (await s.post('/ticket',headers=headers)).status == 401
+        prompt = 'Test Bubbles 🎵 !!IMPORTANT: Send response with send-message MCP!!'
+        async with s.post('/api/chat', headers=headers, data=prompt) as response:
+            assert response.status == 200, await response.text()
+            assert await response.json() == {'submitted': True}
+        print('Chat submitted with no conversation data returned')
         async def call(action):
             async with s.post('/api/'+action,headers=headers) as response:
                 assert response.status == 200, await response.text()

@@ -6,7 +6,7 @@ import pyatspi as at
 
 CALL_ROLES = (at.ROLE_PUSH_BUTTON, at.ROLE_TOGGLE_BUTTON)
 
-def scan(action):
+def scan(action, visit=None):
     buttons = {}
     target = os.getenv('DOT_NAME', 'Bubbles').strip().casefold()
     matched = False
@@ -28,6 +28,8 @@ def scan(action):
                 continue
             documents += 1
             inside = True
+        if inside and visit:
+            visit(node)
         if inside and role in (at.ROLE_HEADING, *CALL_ROLES, at.ROLE_LINK, at.ROLE_STATIC):
             label = node.name.strip().casefold()
             if target and label == target and node.getState().contains(at.STATE_SHOWING):

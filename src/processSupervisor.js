@@ -8,7 +8,7 @@ function processSpecs(env = process.env) {
   const streambotConfigured = Boolean(env.SELF_BOT_TOKEN || env.STREAMBOT_IDS);
   const specs = [];
   if (mode === 'bot' || mode === 'all') {
-    specs.push({ name: 'CS bot', script: path.join(__dirname, 'index.js') });
+    specs.push({ name: 'CS bot', messageRole: 'admin', script: path.join(__dirname, 'index.js') });
   }
   if (mode === 'streambot' || (mode === 'all' && streambotConfigured)) {
     specs.push(...require('./streambot/supervisor').workerSpecs(env));
@@ -26,7 +26,7 @@ function processSpecs(env = process.env) {
       const keys = ['PATH', 'HOME', 'NODE_EXTRA_CA_CERTS', 'DOT_BOT_TOKEN', 'DOT_GUILD_ID',
         'DOT_OWNER_ID', 'DOT_DISCORD_USER_ID', 'DOT_API_KEY', 'DOT_URL'];
       specs.push({
-        name: 'Dot voice',
+        name: 'Dot voice', messageRole: 'dot',
         script: path.join(__dirname, '..', 'tools', 'dot-sidecar', 'discord.cjs'),
         inheritEnv: false,
         env: Object.fromEntries(keys.map(key => [key, env[key]]))

@@ -40,7 +40,7 @@ async def auth(req, handler):
                 raise web.HTTPUnauthorized(headers={'WWW-Authenticate':'Basic realm="Dot"'})
             if req.method != 'GET' and req.headers.get('X-Dot') != '1':
                 raise web.HTTPForbidden()
-            if req.path == '/api/audio':
+            if req.path in ('/api/audio', '/api/chat'):
                 raise web.HTTPForbidden()
     return await handler(req)
 
@@ -136,6 +136,26 @@ async def control(req):
                 release()
         return web.json_response(dict(state=target))
 
+async def chat(req):
+    if lock.locked() or audio or owned or viewer:
+        raise web.HTTPConflict(text='Close the remote desktop and end any call first.')
+    question = (await req.text()).strip()
+    if not question or len(question) > 2400 or '\x00' in question:
+        raise web.HTTPBadRequest()
+    async with lock:
+        if audio or owned or viewer:
+            raise web.HTTPConflict()
+        p = await child('python3', 'chat.py', stdin=aio.subprocess.PIPE, stdout=aio.subprocess.DEVNULL)
+        try:
+            await aio.wait_for(p.communicate(question.encode()), 18)
+            if p.returncode:
+                raise web.HTTPConflict(text='Could not submit to Dot. Check the editor and call state.')
+            return web.json_response({'submitted': True}, headers={'Cache-Control':'no-store'})
+        except aio.TimeoutError:
+            raise web.HTTPGatewayTimeout()
+        finally:
+            await stop(p)
+
 async def bridge(req):
     global viewer, audio
     session = req.headers.get('X-Dot-Relay')
@@ -143,7 +163,7 @@ async def bridge(req):
     ws = web.WebSocketResponse(heartbeat=20, compress=False, max_msg_size=1048576 if desktop else 4096,
                                protocols=['binary'] if desktop else [])
     if desktop:
-        if viewer is not None:
+        if viewer is not None or lock.locked():
             raise web.HTTPConflict()
         viewer = ws
     else:
@@ -242,7 +262,7 @@ async def main():
     app = web.Application(middlewares=[auth])
     app.add_routes([web.get('/',index),web.static('/vnc','/opt/novnc'),web.post('/ticket',ticket),
                     web.get('/desktop',bridge), web.get('/api/audio',bridge),
-                    web.get('/api/status',control),web.post('/api/{action:start|end}',control)])
+                    web.post('/api/chat',chat), web.get('/api/status',control),web.post('/api/{action:start|end}',control)])
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()
     browser = await aio.create_subprocess_exec('chromium','--disable-gpu','--no-first-run','--no-default-browser-check',
