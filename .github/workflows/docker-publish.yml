@@ -23,6 +23,40 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Dot sidecar changes
+        id: dot_changes
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          # Compare only the incoming update, not the whole PR on every sync.
+          case "$GITHUB_EVENT_NAME:$ACTION" in
+            pull_request:opened) BEFORE=$(git merge-base "$PR_BASE" "$AFTER") ;;
+            pull_request:synchronize|push:) ;;
+            *) exit 0 ;;
+          esac
+          if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]]; then
+            BEFORE=$(git rev-parse --verify "$AFTER^" 2>/dev/null || git hash-object -t tree /dev/null)
+          elif ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # A force-push can leave the previous tip outside checkout history.
+            git fetch --no-tags --depth=1 origin "$BEFORE" || {
+              echo "::warning::Cannot compare previous tip. Skipping Dot publish."
+              exit 0
+            }
+          fi
+          if git diff --quiet "$BEFORE" "$AFTER" -- tools/dot-sidecar/ ':(exclude,glob)tools/dot-sidecar/**/*.md'; then
+            exit 0
+          else
+            result=$?
+            [[ "$result" == 1 ]] || exit "$result"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -70,6 +104,7 @@ jobs:
 
       - name: Extract Dot sidecar metadata
         id: dot_meta
+        if: steps.dot_changes.outputs.changed == 'true'
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_NAME }}
@@ -82,6 +117,7 @@ jobs:
 
       - name: Build and push Dot sidecar
         id: dot_build
+        if: steps.dot_changes.outputs.changed == 'true'
         uses: docker/build-push-action@v6
         with:
           context: ./tools/dot-sidecar
@@ -101,6 +137,12 @@ jobs:
             echo '```'
             echo
             printf 'Digest: `%s`\n' '${{ steps.build.outputs.digest }}'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write Dot sidecar summary
+        if: steps.dot_build.outcome == 'success'
+        run: |
+          {
             echo
             echo "## Dot sidecar published"
             echo
@@ -128,12 +170,14 @@ jobs:
               ...tags.map((tag) => `- \`${tag}\``),
               '',
               `Digest: \`${{ steps.build.outputs.digest }}\``,
-              '',
-              '### Dot sidecar',
-              '',
-              ...dotTags.map((tag) => `- \`${tag}\``),
-              '',
-              `Digest: \`${{ steps.dot_build.outputs.digest }}\``
+              ...(dotTags.length ? [
+                '',
+                '### Dot sidecar',
+                '',
+                ...dotTags.map((tag) => `- \`${tag}\``),
+                '',
+                `Digest: \`${{ steps.dot_build.outputs.digest }}\``
+              ] : [])
             ].join('\n');
 
             const { owner, repo } = context.repo;
