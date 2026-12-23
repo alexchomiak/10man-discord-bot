@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { VoiceChannelStatus } = require('./voiceChannelStatus');
 const { MAX_ARTWORK_BYTES, CAPABILITY, artworkScope } = require('./presenceArtwork');
 const { sanitizeAvailableChannels, BROKER_MAX_PAYLOAD } = require('./workerChannels');
 const { WebSocketServer, WebSocket } = require('ws');
@@ -51,6 +52,7 @@ class StreamBroker {
     this.requestTimeoutMs = requestTimeoutMs;
     this.log = log;
     this.workers = new Map();
+    this.voiceChannelStatus = new VoiceChannelStatus(this);
     this.knownWorkerIds = new Set();
     this.pending = new Map();
     this.server = null;
@@ -117,13 +119,20 @@ class StreamBroker {
         this.knownWorkerIds.add(id);
         this.workers.set(id, { id, userId, socket, status: message.status || null,
           profile: workerProfile(message.profile),
-          accessCode, videoQuality: message.videoQuality || null, queueLimit: message.queueLimit || 100, queueGapSeconds: message.queueGapSeconds ?? 15, contentSnapshotPreview: message.contentSnapshotPreview === true && message.contentAwareImagePreview !== true, contentAwareImagePreview: message.contentAwareImagePreview === true, deriveNicknameFromContent: message.deriveNicknameFromContent === true, musicMode: message.musicMode === true, capabilities: message.capabilities || [],
+          accessCode, videoQuality: message.videoQuality || null, queueLimit: message.queueLimit || 100, queueGapSeconds: message.queueGapSeconds ?? 15, contentSnapshotPreview: message.contentSnapshotPreview === true && message.contentAwareImagePreview !== true, contentAwareImagePreview: message.contentAwareImagePreview === true, deriveNicknameFromContent: message.deriveNicknameFromContent === true, deriveVoiceChannelStatus: message.deriveVoiceChannelStatus === true, musicMode: message.musicMode === true, capabilities: message.capabilities || [],
           externalChannels: [], availableChannels: [], channelsTruncated: false, connectedAt: Date.now() });
+        this.voiceChannelStatus.sync();
         this.log(`[stream-broker] worker connected: ${id}`);
         return;
       }
       if (!socket.workerId) return;
       const worker = this.workers.get(socket.workerId);
+      if (message.type === 'voice-status-release' && worker?.socket === socket && typeof message.requestId === 'string') {
+        void this.voiceChannelStatus.release(worker.id, message).finally(() => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'voice-status-released', requestId: message.requestId }), () => {});
+        }).catch(() => {});
+        return;
+      }
       if (message.type === 'presence-artwork' && worker?.socket === socket) {
         const scope = artworkScope(worker.status);
         const encoded = message.jpeg;
@@ -151,6 +160,8 @@ class StreamBroker {
         worker.contentAwareImagePreview = message.contentAwareImagePreview === true;
         worker.contentSnapshotPreview = message.contentSnapshotPreview === true && !worker.contentAwareImagePreview;
         worker.deriveNicknameFromContent = message.deriveNicknameFromContent === true;
+        worker.deriveVoiceChannelStatus = message.deriveVoiceChannelStatus === true;
+        this.voiceChannelStatus.sync();
         if (message.profile) worker.profile = workerProfile(message.profile);
       }
       if (message.type === 'available-channels' && worker) {
@@ -175,6 +186,8 @@ class StreamBroker {
             worker.contentAwareImagePreview = message.result.contentAwareImagePreview === true;
             worker.contentSnapshotPreview = message.result.contentSnapshotPreview === true && !worker.contentAwareImagePreview;
             worker.deriveNicknameFromContent = message.result.deriveNicknameFromContent === true;
+            worker.deriveVoiceChannelStatus = message.result.deriveVoiceChannelStatus === true;
+            this.voiceChannelStatus.sync();
           }
           if (worker && pending.operation === 'list-channels' && message.result?.ok) {
             worker.availableChannels = sanitizeAvailableChannels(message.result.availableChannels);
@@ -189,6 +202,7 @@ class StreamBroker {
       const id = socket.workerId;
       if (id && this.workers.get(id)?.socket === socket) {
         this.workers.delete(id);
+        this.voiceChannelStatus.sync();
         this.log(`[stream-broker] worker disconnected: ${id}`);
         for (const [requestId, pending] of this.pending) {
           if (pending.workerId !== id) continue;
@@ -201,7 +215,7 @@ class StreamBroker {
   }
 
   listWorkers() {
-    return [...this.workers.values()].map(({ id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt }) => ({ id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt }));
+    return [...this.workers.values()].map(({ id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, deriveVoiceChannelStatus, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt }) => ({ id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, deriveVoiceChannelStatus, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt }));
   }
 
   getPresenceArtwork(workerId, capability) {
@@ -225,8 +239,13 @@ class StreamBroker {
     const workerId = this.resolveWorkerId(requested);
     const worker = this.workers.get(workerId);
     if (!worker || worker.socket.readyState !== WebSocket.OPEN) return null;
-    const { id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt } = worker;
-    return { id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt };
+    const { id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, deriveVoiceChannelStatus, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt } = worker;
+    return { id, userId, status, profile, contentAwareImagePreview, contentSnapshotPreview, deriveNicknameFromContent, deriveVoiceChannelStatus, musicMode, videoQuality, queueLimit, queueGapSeconds, capabilities, externalChannels, availableChannels, channelsTruncated, connectedAt };
+  }
+
+  // Keep the public capability out of worker listings and status snapshots.
+  publicAccessCode(workerId) {
+    return this.workers.get(workerId)?.accessCode;
   }
 
   getWorkerByAccessCode(code) {
@@ -244,7 +263,7 @@ class StreamBroker {
     return String(requested || this.defaultWorkerId || 'primary');
   }
 
-  async request(operation, payload = {}, requestedWorkerId) {
+  async request(operation, payload = {}, requestedWorkerId, timeoutMs = this.requestTimeoutMs) {
     const workerId = this.resolveWorkerId(requestedWorkerId);
     const worker = this.workers.get(workerId);
     if (!worker || worker.socket.readyState !== WebSocket.OPEN) {
@@ -257,7 +276,7 @@ class StreamBroker {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         reject(new Error(`Streambot '${workerId}' timed out handling ${operation}.`));
-      }, this.requestTimeoutMs);
+      }, timeoutMs);
       timer.unref?.();
       this.pending.set(requestId, { workerId, operation, resolve, reject, timer });
       const failed = error => {
@@ -273,6 +292,7 @@ class StreamBroker {
   }
 
   async close() {
+    this.voiceChannelStatus.close();
     clearInterval(this.heartbeat);
     this.heartbeat = null;
     for (const worker of this.workers.values()) worker.socket.terminate();

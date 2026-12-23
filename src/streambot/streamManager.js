@@ -18,6 +18,7 @@ const { PersistentTrackFeeder } = require('./persistentTrackFeeder');
 const demuxGuard = require('./demuxGuard');
 const telemetry = require('./telemetry');
 const { AppDiagnostics } = require('./appDiagnostics');
+const { benchmarkOptions, runStage } = require('./jellyfinBenchmark');
 const { createOtlpMetrics } = require('./otlpMetrics');
 const browserStream = require('./browserStream');
 const { isYoutubeHlsUrl } = require('./sources');
@@ -26,6 +27,7 @@ const { progressOverlayFilter } = require('./progressOverlay');
 const { createFillerArtwork, fillerCountdownFilter, workerDashboardUrl, createQrPreview } = require('./fillerArtwork');
 const { createMusicArtwork, updateMusicQueue, startMusicQueueFrames,
   stopMusicQueueFrames, musicQueueFilter } = require('./musicArtwork');
+const { skyFilter } = require('./musicSky');
 const { musicVisualizerFilter } = require('./musicVisualizer');
 const { uploadStreamPreview, snapshotPreview, programmeImage, programmePreviewKey } = require('./streamPreview');
 
@@ -125,6 +127,7 @@ class StreamManager {
     this.progressOverlay = false;
     this.musicMode = false;
     this.deriveNicknameFromContent = false;
+    this.deriveVoiceChannelStatus = false;
     this.contentAwareImagePreview = false;
     this.contentSnapshotPreview = true;
     this.previewModeController = new AbortController();
@@ -133,7 +136,7 @@ class StreamManager {
     this.shareTvNicknameRefresh = new ShareTvNicknameRefresh({
       fetchPreview: (input, signal) => require('./sources').getShareTvPreview(input, this.config, signal),
       isCurrent: piece => Boolean(this.config.shareTvBase && this.config.shareTvApiKey) &&
-        (this.contentAwareImagePreview || this.deriveNicknameFromContent || /^\d{17,20}$/.test(this.config.playerPresenceApplicationId || '')) && this.contentNickname.isCurrent(piece),
+        (this.contentAwareImagePreview || this.deriveNicknameFromContent || this.deriveVoiceChannelStatus || /^\d{17,20}$/.test(this.config.playerPresenceApplicationId || '')) && this.contentNickname.isCurrent(piece),
       onProgramme: async (piece, title, programme) => {
         piece.contentTitle = title;
         piece.programmeDescription = typeof programme?.description === 'string' ? programme.description : null;
@@ -477,6 +480,15 @@ class StreamManager {
     return videoModule.Encoders?.software?.({ x264: { preset: cfg.softwarePreset || 'superfast', tune: 'film' } }) || null;
   }
 
+  _baseScaleFilter(useVaapiFrames, height) {
+    const width = this.config.streamWidth || 1920;
+    return useVaapiFrames
+      ? `scale_vaapi=w=${width}:h=${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12,` +
+        `pad_vaapi=w=${width}:h=${height}:x=(ow-iw)/2:y=(oh-ih)/2`
+      : `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,` +
+        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+  }
+
   _buildDashMerge(videoModule, videoUrl, audioUrl, startOffsetSec, singleOptions = null, piece = null) {
     const cfg = this.config;
     const ff = require('fluent-ffmpeg');
@@ -624,18 +636,16 @@ class StreamManager {
           ? 'deinterlace_vaapi=mode=motion_adaptive:rate=frame:auto=1,'
           : 'bwdif=mode=send_frame:parity=auto:deint=interlaced,')
       : '';
-    const baseVideoFilter = useVaapiFrames
-      ? `${deinterlaceFilter}scale_vaapi=w=${cfg.streamWidth || 1920}:h=${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12,` +
-        `pad_vaapi=w=${cfg.streamWidth || 1920}:h=${height}:x=(ow-iw)/2:y=(oh-ih)/2`
-      : `${deinterlaceFilter}scale=${cfg.streamWidth || 1920}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,` +
-        `pad=${cfg.streamWidth || 1920}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+    const baseVideoFilter = deinterlaceFilter + this._baseScaleFilter(useVaapiFrames, height);
     // A GPU-to-CPU transfer is needed only while a finite VOD overlay is
     // visible. With the preference off, retain the original all-VAAPI path.
     const videoFilter = musicMode && piece?.musicArtwork
-      ? `[0:v]${baseVideoFilter}[base];` +
-        (piece.musicArtwork.visualizer ? musicVisualizerFilter({ width: cfg.streamWidth || 1920, height, fps }) : '') +
-        `movie=${piece.musicArtwork.file}[art];` +
-        `[${piece.musicArtwork.visualizer ? 'visual' : 'base'}][art]overlay=0:0:eof_action=repeat[stage];` +
+      ? `[0:v]${baseVideoFilter}[canvas];movie=${piece.musicArtwork.file}[art];` +
+        (piece.musicArtwork.sky ? skyFilter(piece.musicArtwork.sky, cfg.streamWidth || 1920, height, fps) + '[backdrop]' : '[canvas]') +
+        '[art]overlay=0:0:eof_action=repeat' +
+        (piece.musicArtwork.visualizer
+          ? '[base];' + musicVisualizerFilter({ width: cfg.streamWidth || 1920, height, fps, palette: piece.musicArtwork.palette }) + '[visual]null[stage];'
+          : '[stage];') +
         musicQueueFilter({ width: cfg.streamWidth || 1920, height, chaptered: piece.musicArtwork.chaptered }) +
         (cfg.videoEncoder === 'vaapi' ? ',format=nv12,hwupload' : '') + '[v]'
       : showProgress
@@ -651,8 +661,10 @@ class StreamManager {
     command.output(output).outputFormat('nut');
     if (musicMode && piece?.musicArtwork) command.complexFilter(videoFilter, 'v');
     else command.addOutputOption('-map 0:v:0').videoFilter(videoFilter);
+    const benchmarkVideoOnly = piece?.benchmark?.stage === 'video-encode';
+    if (benchmarkVideoOnly) command.noAudio();
+    else command.addOutputOption((audioUrl || needsSilentAudio || musicMode) ? '-map 1:a:0' : `-map 0:a:${piece?.benchmark?.audioIndex ?? 0}${piece?.benchmark?.audioRequired ? '' : '?'}`);
     command
-      .addOutputOption((audioUrl || needsSilentAudio || musicMode) ? '-map 1:a:0' : '-map 0:a:0?')
       .fpsOutput(fps)
       .addOutputOption([
         '-fps_mode', 'cfr', '-b:v', `${bitrate}k`, '-maxrate:v', `${bitrateMax}k`,
@@ -714,7 +726,7 @@ class StreamManager {
     }
 
     // Audio: libopus 48k stereo @streamAudioBitrate k (mirrors newApi.js:147-161).
-    command
+    if (!benchmarkVideoOnly) command
       .audioChannels(2)
       .audioFrequency(48000)
       .audioCodec('libopus')
@@ -748,10 +760,10 @@ class StreamManager {
     let bindableEndpoint = null;
     let zmqNamespace = null;
     try {
-      const dyn = require('zeromq');
+      const dyn = !benchmarkVideoOnly && require('zeromq');
       zmqNamespace = dyn;
       for (const ep of candidateEndpoints) {
-        if (tryBind(dyn, ep)) { bindableEndpoint = ep; break; }
+        if (dyn && tryBind(dyn, ep)) { bindableEndpoint = ep; break; }
       }
     } catch { /* zeromq not loadable — volume control will be off */ }
 
@@ -760,8 +772,8 @@ class StreamManager {
     // Discord before that flag changes. Keep this tail finite: the existing
     // -shortest output still ends and advances the queue normally.
     const musicVoiceTail = musicMode && !piece?.isFiller && !piece?.isLive;
-    command.audioFilters(`volume@internal_lib=1.0${padAudio ? ',apad' : musicVoiceTail ? ',apad=pad_dur=2.5' : ''}`);
-    if (bindableEndpoint) {
+    if (!benchmarkVideoOnly) command.audioFilters(`volume@internal_lib=1.0${padAudio ? ',apad' : musicVoiceTail ? ',apad=pad_dur=2.5' : ''}`);
+    if (bindableEndpoint && !benchmarkVideoOnly) {
       command.audioFilters(`azmq=b=${bindableEndpoint.replaceAll(':', '\\\\:')}`);
     } else {
       this._verbose('dash merge: azmq filter skipped (no bindable loopback endpoint); volume fixed at 1.0');
@@ -1176,21 +1188,28 @@ class StreamManager {
     return this._buildDashMerge(videoModule, piece.streamUrl, null, piece.startOffsetSec, options, piece);
   }
 
-  async benchmarkJellyfin(streamUrl, { durationSec = 10, offsetSec = 0 } = {}) {
-    if (!Number.isInteger(durationSec) || durationSec < 3 || durationSec > 15 ||
-        !Number.isInteger(offsetSec) || offsetSec < 0 || offsetSec > 86400) {
-      return { ok: false, message: 'Benchmark duration must be 3–15 seconds and offset 0–86400 seconds.' };
-    }
+  async benchmarkJellyfin(streamUrl, payload = {}) {
+    const options = benchmarkOptions(payload);
+    if (!options) return { ok: false, message: 'Invalid benchmark stage, duration (3–15 seconds), offset or audio index.' };
+    const { durationSec, offsetSec, stage, audioIndex } = options;
     if (this._benchmarkRunning) return { ok: false, message: 'A benchmark is already running.' };
     this._benchmarkRunning = true;
     const requestedAt = Date.now();
     const benchmark = this._serialize(async () => {
       if (Date.now() - requestedAt > 5000) return { ok: false, message: 'Worker is busy. Benchmark was not started.' };
       if (this.voiceLink) return { ok: false, message: 'Leave the voice channel before benchmarking this worker.' };
+      if (!['full', 'video-encode'].includes(stage)) {
+        const useVaapi = this.config.videoEncoder === 'vaapi' && this.config.hardwareDecode === true;
+        const scaleFilter = this._baseScaleFilter(useVaapi, this.config.streamHeight || 1080);
+        return { ...await runStage({ input: streamUrl, options, config: this.config, scaleFilter }),
+          quality: this.videoQuality(), hardwareDecode: useVaapi };
+      }
       const videoModule = await this._video();
-      const piece = { streamUrl, startOffsetSec: offsetSec, isLive: false, benchmark: { durationSec } };
+      const piece = { streamUrl, startOffsetSec: offsetSec, isLive: false,
+        benchmark: { ...options, audioRequired: payload.audioIndex !== undefined } };
       const started = performance.now();
       let frames = 0;
+      let mediaSeconds = 0;
       let bytes = 0;
       let timedOut = false;
       let result;
@@ -1200,7 +1219,11 @@ class StreamManager {
         result.command.on('start', () => {
           if (timedOut) { try { result.command.kill('SIGKILL'); } catch {} }
         });
-        result.command.on('progress', progress => { frames = progress.frames || frames; });
+        result.command.on('progress', progress => {
+          frames = progress.frames || frames;
+          const parts = String(progress.timemark || '').split(':').map(Number);
+          if (parts.length === 3 && parts.every(Number.isFinite)) mediaSeconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
+        });
         result.output.on('data', chunk => { bytes += chunk.length; });
         result.output.on('error', () => {});
         const deadline = new Promise((_, reject) => {
@@ -1214,8 +1237,8 @@ class StreamManager {
         await Promise.race([result.promise, deadline]);
         if (!bytes || result.command.process?.exitCode !== 0) return { ok: false, message: 'Benchmark did not complete successfully.' };
         const elapsedSec = (performance.now() - started) / 1000;
-        return { ok: true, elapsedSec, durationSec, frames, bytes,
-          framesPerSecond: frames / elapsedSec, quality: this.videoQuality(),
+        return { ok: true, stage, audioIndex, elapsedSec, durationSec, mediaSeconds, frames, bytes,
+          framesPerSecond: frames / elapsedSec, realtimeFactor: mediaSeconds / elapsedSec, quality: this.videoQuality(),
           hardwareDecode: this.config.hardwareDecode === true };
       } catch {
         return { ok: false, message: timedOut ? 'Benchmark timed out.' : 'FFmpeg benchmark failed.' };
@@ -1694,6 +1717,9 @@ class StreamManager {
     };
     const closing = (async () => {
       trace('begin');
+      if (this.deriveVoiceChannelStatus && this.releaseVoiceStatus) {
+        try { await this.releaseVoiceStatus(link); } catch { /* status cleanup must never block leaving voice */ }
+      }
       this._clearGraceTimer(link);
       const p = link.pipeline;
       if (p) {
@@ -1954,6 +1980,12 @@ class StreamManager {
     return { ok: true, enabled };
   }
 
+  setVoiceChannelStatus(enabled) {
+    this.deriveVoiceChannelStatus = enabled;
+    this.shareTvNicknameRefresh.sync(this.session);
+    return { ok: true, enabled };
+  }
+
   async setQueueGap(seconds) {
     if (!Number.isInteger(seconds) || seconds < 0 || seconds > 300) {
       return { ok: false, message: 'Between-video interval must be an integer from 0 to 300 seconds.' };
@@ -2112,7 +2144,7 @@ class StreamManager {
     if (!previous || previous.link !== link || now - previous.at >= 1000) {
       this._statusRateSample = { link, at: now, bytes: rtcBytesSent };
     }
-    return { guildId: link.guildId, channelId: link.channelId,
+    return { guildId: link.guildId, channelId: link.channelId, voiceJoinedAt: link.joinedAt,
       streamUrl: /^jellyfin:/i.test(piece?.sourceInput || '') ? null : piece?.videoUrl || piece?.streamUrl || null,
       title: (piece?.shareTvChannel || piece?.shareTvMetadata) && !piece.isFiller && piece.contentTitle ? piece.contentTitle : piece?.title || null,
       startedAt: piece?.startedAt || link.joinedAt,
@@ -2196,6 +2228,7 @@ class StreamManager {
         this._cancelPiece(active);
         if (!pipeline.writerTask) this._pump(link, await this.preparePlayback(await this._video()));
       }
+      this.playerPresence?.sync();
       return { ok: true, enabled, restarted: !!active };
     });
   }

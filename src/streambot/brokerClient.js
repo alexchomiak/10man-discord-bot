@@ -1,10 +1,11 @@
 'use strict';
 
 const { WebSocket } = require('ws');
+const { randomUUID } = require('node:crypto');
 const { BROKER_MAX_PAYLOAD } = require('../workerChannels');
 const { PresenceArtwork } = require('./presenceArtwork');
 
-const CAPABILITIES = ['diagnostics', 'operator-channels', 'operator-voice', 'scoped-move', 'scoped-queue-management', 'scoped-stream-control', 'scoped-playback', 'play', 'scheduled-play', 'join', 'move', 'stop', 'status', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'set-global-name', 'resolve-channel', 'list-channels', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality'];
+const CAPABILITIES = ['diagnostics', 'benchmark-stages', 'operator-channels', 'operator-voice', 'scoped-move', 'scoped-queue-management', 'scoped-stream-control', 'scoped-playback', 'play', 'scheduled-play', 'join', 'move', 'stop', 'status', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'set-global-name', 'resolve-channel', 'list-channels', 'set-content-nickname', 'set-voice-channel-status', 'voice-channel-status', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality'];
 
 function ownProfile(user, manager) {
   const guildId = manager?.voiceLink?.guildId;
@@ -42,6 +43,8 @@ class StreamBrokerClient {
     this.reconnectTimer = null;
     this.statusTimer = null;
     this.results = new Map();
+    this.voiceStatusReleases = new Map();
+    if (streamManager) streamManager.releaseVoiceStatus = link => this.releaseVoiceStatus(link);
     this.artwork = new PresenceArtwork(streamManager, artifact => {
       this._publishStatus();
       return this._send({ type: 'presence-artwork', ...artifact });
@@ -109,6 +112,7 @@ class StreamBrokerClient {
       contentAwareImagePreview: this.streamManager.contentAwareImagePreview === true,
         contentSnapshotPreview: this.streamManager.contentSnapshotPreview === true,
       deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true,
+        deriveVoiceChannelStatus: this.streamManager.deriveVoiceChannelStatus === true,
         musicMode: this.streamManager.musicMode === true
       });
       this.artwork.reconnect();
@@ -129,6 +133,7 @@ class StreamBrokerClient {
       clearTimeout(this.occupantTimer); this.occupantTimer = null;
       clearInterval(this.statusTimer);
       this.statusTimer = null;
+      for (const finish of this.voiceStatusReleases.values()) finish();
       this._scheduleReconnect();
     });
   }
@@ -176,6 +181,10 @@ class StreamBrokerClient {
   async _message(raw) {
     let message;
     try { message = JSON.parse(raw.toString()); } catch { return; }
+    if (message.type === 'voice-status-released') {
+      this.voiceStatusReleases.get(message.requestId)?.();
+      return;
+    }
     if (message.type !== 'command' || !message.requestId) return;
     const cached = this.results.get(message.requestId);
     if (cached) { this._send(cached); return; }
@@ -186,12 +195,29 @@ class StreamBrokerClient {
       result = { ok: false, message: error?.message || 'Stream command failed.', status: this.streamManager.status() };
     }
     const response = { type: 'result', requestId: message.requestId, result };
-    if (this._send(response) && message.operation !== 'list-channels' && !message.operation.startsWith('diagnostics-')) {
+    if (this._send(response) && message.operation !== 'list-channels' && message.operation !== 'apply-voice-channel-status' && !message.operation.startsWith('diagnostics-')) {
       this.results.set(message.requestId, response);
       if (this.results.size > 100) this.results.delete(this.results.keys().next().value);
     }
-    this._publishStatus();
-    this.artwork.sync();
+    if (message.operation !== 'apply-voice-channel-status') {
+      this._publishStatus();
+      this.artwork.sync();
+    }
+  }
+
+  releaseVoiceStatus(link) {
+    if (!link || !this.streamManager.deriveVoiceChannelStatus || this.socket?.readyState !== WebSocket.OPEN) return Promise.resolve();
+    return new Promise(resolve => {
+      const requestId = randomUUID();
+      const finish = () => {
+        clearTimeout(timer);
+        this.voiceStatusReleases.delete(requestId);
+        resolve();
+      };
+      const timer = setTimeout(finish, 2500);
+      this.voiceStatusReleases.set(requestId, finish);
+      if (!this._send({ type: 'voice-status-release', requestId, guildId: link.guildId, channelId: link.channelId })) finish();
+    });
   }
 
   _publishStatus() {
@@ -201,11 +227,13 @@ class StreamBrokerClient {
       contentAwareImagePreview: this.streamManager.contentAwareImagePreview === true,
         contentSnapshotPreview: this.streamManager.contentSnapshotPreview === true,
       deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true,
+        deriveVoiceChannelStatus: this.streamManager.deriveVoiceChannelStatus === true,
         musicMode: this.streamManager.musicMode === true });
   }
 
   close() {
     this.closed = true;
+    for (const finish of this.voiceStatusReleases.values()) finish();
     this.artwork.close();
     clearTimeout(this.occupantTimer);
     this.occupantTimer = null;

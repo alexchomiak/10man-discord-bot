@@ -65,6 +65,11 @@ test('API scopes enforce key management, controls and diagnostics independently 
   assert.equal((await metrics.json()).samples[0].metrics.video_frames_per_second, 30);
   assert.equal((await request('/api/v1/workers/one/diagnostics', key.secret, 'DELETE')).status, 200);
   assert.deepEqual(calls.map(call => call[0]), ['pause', 'diagnostics-start', 'diagnostics-read', 'diagnostics-stop']);
+  assert.equal((await request('/api/v1/workers/one/benchmark', key.secret, 'POST', { itemId: '734e8b50b9404c54f2f39d7acd7fe0af', stage: 'decode' })).status, 409);
+  worker.capabilities.push('benchmark-stages');
+  assert.equal((await request('/api/v1/workers/one/benchmark', key.secret, 'POST', { source: 'http://jellyfin.local/Items/734e8b50b9404c54f2f39d7acd7fe0af/Download', stage: 'read' })).status, 403);
+  assert.equal((await request('/api/v1/workers/one/benchmark', key.secret, 'POST', { itemId: '734e8b50b9404c54f2f39d7acd7fe0af', stage: 'decode' })).status, 200);
+  assert.equal(calls.at(-1)[0], 'diagnostics-benchmark');
   assert.equal((await request(`/api/admin/api-keys/${key.id}`, 'admin', 'DELETE')).status, 200);
   assert.equal((await request('/api/v1/workers', key.secret)).status, 401);
 });
@@ -149,4 +154,27 @@ test('API capture and playback control traverse the actual worker broker connect
   assert.equal(result.samples[0].metrics.ffmpeg_frames_per_second, 30);
   assert.equal((await request('/api/v1/workers/one/diagnostics', key.secret, 'DELETE')).status, 200);
   assert.equal(manager.appDiagnostics.active, false);
+});
+
+test('Jellyfin benchmark stages isolate input, GPU filters, and alternate audio', () => {
+  const { benchmarkOptions, benchmarkDownloadUrl, benchmarkArgs } = require('../src/streambot/jellyfinBenchmark');
+  const itemId = '734e8b50b9404c54f2f39d7acd7fe0af';
+  const input = `http://jellyfin.local:8096/Items/${itemId}/Download?ApiKey=test`;
+  assert.equal(benchmarkDownloadUrl(input, itemId), input);
+  assert.equal(benchmarkDownloadUrl('file:///etc/passwd'), null);
+  assert.equal(benchmarkDownloadUrl(input + '&other=true'), null);
+  assert.equal(benchmarkDownloadUrl(input, 'other'), null);
+  assert.equal(benchmarkOptions({ stage: 'arbitrary' }), null);
+  assert.equal(benchmarkOptions({ durationSec: 16 }), null);
+  const config = { videoEncoder: 'vaapi', hardwareDecode: true };
+  const args = (stage, audioIndex = 0) => benchmarkArgs({ input, config,
+    options: benchmarkOptions({ stage, audioIndex }), scaleFilter: 'scale_vaapi=w=1920:h=1080:format=nv12' });
+  assert.ok(args('read').includes('copy'));
+  assert.ok(!args('read').includes('-hwaccel'));
+  assert.ok(args('decode').includes('vaapi'));
+  assert.ok(!args('decode').includes('-vf'));
+  assert.ok(args('scale').includes('scale_vaapi=w=1920:h=1080:format=nv12'));
+  assert.ok(args('scale').includes('wrapped_avframe'));
+  assert.ok(args('audio', 2).includes('0:a:2'));
+  assert.ok(!args('audio', 2).includes('-hwaccel'));
 });

@@ -4,7 +4,7 @@ const { matchesSchema } = require('./botMcp');
 const { PartyError } = require('./partyManager');
 
 const PLAYBACK = new Set(['play', 'queue-jellyfin', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'clear-queue']);
-const WORKERS = new Set(['join', 'move', 'stop', 'set-name', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality']);
+const WORKERS = new Set(['join', 'move', 'stop', 'set-name', 'set-content-nickname', 'set-voice-channel-status', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality']);
 const requiredScope = operation => PLAYBACK.has(operation) ? 'playback' : WORKERS.has(operation) ? 'workers' : null;
 
 // Machine responses may include signed media URLs or URLs containing a

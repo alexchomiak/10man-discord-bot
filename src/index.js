@@ -19,6 +19,7 @@ const { AnnouncementManager } = require('./announcementManager');
 const { PlayerManager, summarizeError: summarizePlayerError } = require('./playerManager');
 const { COMMANDS, DRAFT_TYPE_CHOICES } = require('./commands.ts');
 const { DISCORD_MESSAGES } = require('./messages.ts');
+const { StreamControlCards } = require('./streamControlCards');
 const { StreamBroker } = require('./streamBroker');
 const { createStreamDashboard } = require('./streamDashboard');
 const {
@@ -269,6 +270,15 @@ const streamBroker = new StreamBroker({
   port: config.streamBrokerPort,
   secret: config.streamBrokerSecret,
   defaultWorkerId: config.defaultStreambotId
+});
+const streamCards = new StreamControlCards({
+  broker: streamBroker,
+  channelId: process.env.STREAM_CONTROL_CHANNEL_ID?.trim(),
+  roleId: process.env.STREAM_CONTROL_ROLE_ID?.trim(),
+  lobbyId: config.partyLobbyChannelId,
+  baseUrl: config.streamDashboardPassword && process.env.STREAM_DASHBOARD_BASE_URL?.trim(),
+  randomCodes: config.streamDashboardRandomCodes,
+  allowedUserIds: config.streamAllowedUserIds
 });
 streamBroker.start();
 if (!streamBroker.enabled) {
@@ -547,6 +557,7 @@ const partyCommand = new SlashCommandBuilder()
 function registerClientListeners(client) {
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}`);
+  streamCards.start(readyClient);
   void partyManager.start(readyClient).catch(error => console.error('Failed to initialize voice parties:', error));
 
   try {
@@ -582,6 +593,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
+    if (await streamCards.handle(interaction)) return;
     if (interaction.isAutocomplete() && interaction.commandName === 'party') {
       const focused = interaction.options.getFocused(true);
       const choices = focused.name === 'private'
@@ -921,6 +933,7 @@ const stopGatewayLogin = require('./discordGatewayHealth').loginDiscordWithRetry
 });
 
 async function shutdown() {
+  streamCards.close();
   await partyManager.close().catch(error => console.error('Party shutdown failed:', error));
   await stopGatewayLogin().catch(error => {
     console.error('[discord-gateway] shutdown failed:', error?.code || error?.name || 'Error');

@@ -6,76 +6,141 @@ const os = require('node:os');
 const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const QRCode = require('qrcode');
+const { createMusicSky } = require('./musicSky');
 const sharp = require('sharp');
 const { workerDashboardUrl, fetchArtworkImage, circularAvatar } = require('./fillerArtwork');
 
 function escapeXml(value) {
   return String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[char]);
 }
+function fitSize(label, width, max, bold = false) {
+  const units = Array.from(label).reduce((n, c) =>
+    n + (/[MW@%]|[^\x00-\x7F]/.test(c) ? 1.1 : /[A-Z]/.test(c) ? 0.8 : 0.62), 0);
+  return Math.min(max, Math.floor(width / (units * (bold ? 1.08 : 1))));
+}
+
 function shorten(value, limit) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
-  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+  const chars = Array.from(text);
+  return chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : text;
 }
 async function translucentImage(image, width, height, opacity = 0.88) {
   if (!image) return null;
   const mask = Buffer.from(`<svg width="${width}" height="${height}"><rect width="100%" height="100%" fill="#fff" fill-opacity="${opacity}"/></svg>`);
   return sharp(image).ensureAlpha().composite([{ input: mask, blend: 'dest-in' }]).png().toBuffer();
 }
-function titleMarkup(title, y = 505) {
-  const words = shorten(title || 'Nothing playing', 76).split(' ');
-  const lines = [''];
-  for (const word of words) {
-    const line = lines[lines.length - 1];
-    if (line && `${line} ${word}`.length > 37 && lines.length < 2) lines.push(word);
-    else lines[lines.length - 1] = line ? `${line} ${word}` : word;
+// Sample the decoded thumbnail once. Boost subdued artwork to readable accents
+// without running any color analysis in the audio or video frame loop.
+async function musicPalette(image) {
+  if (!image) return ['acffba', '70bfff'];
+  const pixels = await sharp(image).resize(12, 8, { fit: 'fill' }).removeAlpha().toColourspace('srgb').raw().toBuffer();
+  let best = 0, hue = 144;
+  for (let i = 0; i < pixels.length; i += 3) {
+    const [r, g, b] = pixels.subarray(i, i + 3);
+    const max = Math.max(r, g, b), delta = max - Math.min(r, g, b);
+    if (delta < 20 || delta <= best) continue;
+    best = delta;
+    hue = 60 * (max === r ? (g - b) / delta : max === g ? 2 + (b - r) / delta : 4 + (r - g) / delta);
   }
-  return lines.map((line, index) =>
-    `<tspan x="500" y="${y + index * 40}">${escapeXml(shorten(line, 40))}</tspan>`).join('');
+  function color(h, low) {
+    return [0, 4, 2].map(offset => {
+      const k = (h / 60 + offset + 6) % 6;
+      return Math.round(255 - (255 - low) * Math.max(0, Math.min(1, 5 - k, k - 1))).toString(16).padStart(2, '0');
+    }).join('');
+  }
+  return [color(hue, 135), color(hue + (hue > -30 && hue < 75 ? -46 : 68), 110)];
 }
-function musicSvg(url, workerId, title, hasThumbnail, chaptered = false, visualizer = false) {
-  const displayUrl = escapeXml(shorten(url, 67));
-  const worker = escapeXml(shorten(workerId.toUpperCase(), 32));
-  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080"><style>text{font-family:DejaVu Sans,Arial,sans-serif}</style>
-    <rect width="1920" height="1080" fill="#0b111a"${visualizer ? ' fill-opacity="0.12"' : ''}/>
-    <rect x="36" y="36" width="1848" height="1008" rx="26" fill="#17232d"${visualizer ? ' fill-opacity="0.38"' : ''} stroke="#344b44" stroke-width="3"/>
-    <rect x="960" y="92" width="2" height="896" fill="#344b44"/>
-    <rect x="90" y="85" width="56" height="56" rx="14" fill="#d9ff62"/><path d="M109 99 L109 129 L135 114 Z" fill="#17232d"/>
-    <text x="165" y="124" font-size="29" font-weight="700" fill="#e8f2f4">${escapeXml(shorten(streamBrandTitle(), 40))} / MUSIC</text>
-    <text x="1830" y="124" text-anchor="end" font-size="25" fill="#d9ff62">${worker}</text>
-    <text x="500" y="202" text-anchor="middle" font-size="21" letter-spacing="3" fill="#d9ff62">NOW PLAYING</text>
-    <rect x="300" y="225" width="400" height="225" rx="16" fill="#0b141c" fill-opacity="${hasThumbnail ? '0.12' : '0.82'}" stroke="#3b5549" stroke-width="2"/>
-    ${hasThumbnail ? '' : '<text x="500" y="350" text-anchor="middle" font-size="26" fill="#90a3ae">CURRENT TRACK</text>'}
-    ${chaptered ? '' : `<text text-anchor="middle" font-size="30" font-weight="700" fill="#f0f4f6">${titleMarkup(title)}</text>`}
-    <text x="500" y="615" text-anchor="middle" font-size="22" letter-spacing="3" fill="#a9bdbe">SCAN TO ADD MUSIC</text>
-    <text x="500" y="914" text-anchor="middle" font-size="22" fill="#e9f0f4">Scan the QR code or visit</text>
-    <text x="500" y="950" text-anchor="middle" font-size="21" fill="#d9ff62">${displayUrl}</text>
-    <text x="500" y="984" text-anchor="middle" font-size="21" fill="#a9bdbe">to add music to the queue.</text>
-    <text x="1030" y="225" font-size="29" font-weight="700" letter-spacing="3" fill="#d9ff62">UP NEXT</text>
+
+function titleMarkup(title, y = 692) {
+  const lines = [''];
+  for (const word of shorten(title || 'Ready for music', 70).split(' ')) {
+    const line = lines.at(-1);
+    if (line && line.length + word.length >= 31 && lines.length === 1) lines.push(word);
+    else lines[lines.length - 1] = line ? line + ' ' + word : word;
+  }
+  return lines.map((line, i) => {
+    const label = shorten(line, 33);
+    const size = fitSize(label, 788, 51, true);
+    return `<text x="96" y="${y + i * 51}" font-size="${size}" font-weight="700" fill="#fff">${escapeXml(label)}</text>`;
+  }).join('');
+}
+
+function musicSvg(url, workerId, title, hasThumbnail, chaptered, visualizer, palette) {
+  const [a, b] = palette.map(color => '#' + color);
+  const brand = shorten(streamBrandTitle(), 21);
+  const displayUrl = shorten(url.replace(/^https?:\/\//, ''), 42);
+  const worker = escapeXml(shorten(workerId.toUpperCase(), 12));
+  const logo = [14, 30, 48, 24, 38, 18].map((h, i) =>
+    `<rect x="${96 + i * 10}" y="${80 - h / 2}" width="6" height="${h}" rx="3" fill="${a}"/>`).join('');
+  const vinyl = Array.from({ length: 36 }, (_, i) =>
+    `<circle cx="496" cy="366" r="${80 + i * 3.5}" stroke="${a}" opacity="0.16" fill="none"/>`).join('');
+  const ticks = Array.from({ length: 65 }, (_, i) =>
+    `<path d="M${96 + i * 12.5} 945v${i % 8 ? 3 : 9}" stroke="${a}" opacity=".35" stroke-width="2"/>`).join('');
+  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080">
+    <style>text{font-family:DejaVu Sans,Arial,sans-serif;fill:#f7f8ff}.dim{fill:#b5bfd0}.ink{fill:${a}}</style>
+    <defs>
+      <radialGradient id="halo"><stop stop-color="${a}" stop-opacity=".32"/><stop offset="1" stop-color="${a}" stop-opacity="0"/></radialGradient>
+      <radialGradient id="wash"><stop stop-color="${b}" stop-opacity=".23"/><stop offset="1" stop-color="${b}" stop-opacity="0"/></radialGradient>
+      <clipPath id="panel"><rect x="960" y="42" width="906" height="996" rx="34"/></clipPath>
+      <radialGradient id="quiet"><stop offset=".68" stop-color="#0c1020"/><stop offset="1" stop-color="#0c1020" stop-opacity="0"/></radialGradient>
+      <linearGradient id="rim"><stop stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient>
+    </defs>
+    <rect width="1920" height="1080" fill="#080a14" fill-opacity="${visualizer ? 0.46 : 1}"/>
+    <ellipse cx="255" cy="133" rx="970" ry="720" fill="url(#halo)"/>
+    <ellipse cx="720" cy="1000" rx="820" ry="490" fill="url(#wash)"/>
+    <ellipse cx="1830" cy="600" rx="850" ry="980" fill="url(#halo)" opacity=".45"/>
+    <rect x="958" y="40" width="910" height="1000" rx="36" fill="#0c1020" fill-opacity=".78" stroke="#ffffff" stroke-opacity=".12" stroke-width="2"/>
+    <circle cx="1706" cy="153" r="207" fill="url(#quiet)" clip-path="url(#panel)"/>
+    ${logo}
+    <text x="175" y="92" font-size="${fitSize(brand, 388, 35, true)}" font-weight="700">${escapeXml(brand)}</text>
+    <text x="896" y="88" text-anchor="end" class="ink" font-weight="700" font-size="20" letter-spacing="3">MUSIC  /  ${worker}</text>
+    <rect x="94" y="139" width="804" height="454" rx="26" fill="#0c0e18" stroke="url(#rim)" stroke-opacity=".45" stroke-width="2"/>
+    ${hasThumbnail ? '' : `<ellipse cx="496" cy="366" rx="399" ry="221" fill="url(#wash)"/><circle cx="496" cy="366" r="208" fill="#090a12"/>${vinyl}<circle cx="496" cy="366" r="75" fill="url(#rim)"/><circle cx="496" cy="366" r="12" fill="#0a0c14"/>`}
+    <circle cx="104" cy="626" r="7" fill="${a}"/>
+    <text x="127" y="633" font-size="19" font-weight="700" letter-spacing="4" class="ink">${title ? 'NOW PLAYING' : 'STANDBY'}</text>
+    ${chaptered ? '' : titleMarkup(title)}
+    ${visualizer ? ticks : ''}
+    <path d="M96 939H896" stroke="url(#rim)" stroke-width="2" opacity=".55"/>
+    <text x="1004" y="104" class="ink" font-size="19" letter-spacing="4" font-weight="700">WEB CONTROLLER</text>
+    <text x="1000" y="155" font-size="38" font-weight="700">Scan to add music</text>
+    <text x="1003" y="192" class="dim" font-size="${fitSize(displayUrl, 560, 22)}">${escapeXml(displayUrl)}</text>
+    <text x="1000" y="244" font-size="21" font-weight="700" letter-spacing="4" class="ink">UP NEXT</text>
+
   </svg>`);
 }
-function queueSvg(items, { chaptered = false, currentTitle = null } = {}) {
+function queueSvg(items, { chaptered = false, currentTitle = null, palette } = {}) {
   const all = (items || []).filter(item => !item.isFiller);
   const songs = all.slice(0, 10);
   const x = chaptered ? 1000 : 0;
   const width = chaptered ? 1920 : 820;
-  const title = chaptered ? `<text text-anchor="middle" font-family="DejaVu Sans,Arial" font-size="30" font-weight="700" fill="#f0f4f6">${titleMarkup(currentTitle, 240)}</text>` : '';
-  if (!songs.length) return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="700">${title}<text x="${x + 15}" y="45" font-family="DejaVu Sans,Arial" font-size="25" fill="#a9bdbe">Nothing queued yet</text></svg>`);
+  const accent = '#' + palette[0];
   const cards = songs.map((item, index) => {
-    const y = index * 64;
-    return `<rect x="${x}" y="${y}" width="810" height="58" rx="8" fill="#20313b" fill-opacity="0.65" stroke="#3b5549" stroke-opacity="0.65" stroke-width="1"/>
-      <text x="${x + 10}" y="${y + 38}" font-family="DejaVu Sans,Arial" font-size="20" fill="#a9bdbe">${String(index + 1).padStart(2, '0')}</text>
-      <rect x="${x + 45}" y="${y + 7}" width="80" height="45" rx="5" fill="#0b141c" fill-opacity="0.2"/>
-      <text x="${x + 139}" y="${y + 38}" font-family="DejaVu Sans,Arial" font-size="23" fill="#d3dfe3">${escapeXml(shorten(item.title || 'Untitled', 47))}</text>`;
+    const y = index * 70;
+    const duration = Math.round(item.totalDurationSec || item.durationSec || 0);
+    const stamp = duration ? Math.floor(duration / 60) + ':' + String(duration % 60).padStart(2, '0') : '';
+    const label = shorten(item.title || 'Untitled', stamp ? 38 : 42);
+    const size = fitSize(label, stamp ? 550 : 654, 24);
+    return `<rect x="${x}" y="${y}" width="818" height="64" rx="12" fill="${index ? '#1b2131' : accent}" fill-opacity="${index ? 0.65 : 0.14}"/>
+      <text x="${x + 10}" y="${y + 40}" font-size="18" fill="${index ? '#adb5c8' : accent}">${String(index + 1).padStart(2, '0')}</text>
+      <rect x="${x + 45}" y="${y + 9}" width="80" height="45" rx="5" fill="#0b141c" fill-opacity=".2"/>
+      ${item.thumbnail ? '' : `<text x="${x + 75}" y="${y + 41}" font-size="26" fill="${accent}">♪</text>`}
+      <text x="${x + 143}" y="${y + 40}" font-size="${size}" fill="#f0f3fa">${escapeXml(label)}</text>
+      <text x="${x + 800}" y="${y + 40}" font-size="19" text-anchor="end" fill="#bcc4da">${stamp}</text>`;
   }).join('');
-  const more = all.length > songs.length
-    ? `<text x="${x + 12}" y="${songs.length * 64 + 29}" font-family="DejaVu Sans,Arial" font-size="22" fill="#d9ff62">+${all.length - songs.length} more queued</text>` : '';
-  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="700">${title}${cards}${more}</svg>`);
+  const empty = `<circle cx="${x + 410}" cy="270" r="64" fill="${accent}" opacity=".08"/>
+    <path d="M${x + 386} 270h48m-24 -24v48" stroke="${accent}" stroke-width="5" stroke-linecap="round"/>
+    <text x="${x + 410}" y="399" text-anchor="middle" font-size="34" font-weight="700" fill="white">The queue is open</text>
+    <text x="${x + 410}" y="449" text-anchor="middle" font-size="24" fill="#b5bfd0">Scan the code to pick the next track.</text>`;
+  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="750" font-family="DejaVu Sans,Arial,sans-serif">
+    ${chaptered ? titleMarkup(currentTitle, 427) : ''}${cards || empty}
+    ${songs.length ? `<text x="${x + 8}" y="${songs.length * 70 + 31}" font-size="20" fill="${accent}">${all.length > 10 ? '+' + (all.length - 10) + ' more' : all.length + (all.length === 1 ? ' track' : ' tracks')} queued</text>` : ''}
+  </svg>`);
 }
 // Queue PNGs use the same 1920x1080 design coordinates as the base artwork.
 function musicQueueFilter({ width = 1920, height = 1080, chaptered = false } = {}) {
   const sx = width / 1920;
   const sy = height / 1080;
-  return `[2:v]format=rgba,scale=${Math.round((chaptered ? 1920 : 820) * sx)}:${Math.round(700 * sy)}[queue];` +
+  return `[2:v]format=rgba,scale=${Math.round((chaptered ? 1920 : 820) * sx)}:${Math.round(750 * sy)}[queue];` +
     `[stage][queue]overlay=${chaptered ? 0 : Math.round(1000 * sx)}:${Math.round(265 * sy)}:repeatlast=1:shortest=0`;
 }
 function chapterIndex(artwork) {
@@ -98,7 +163,7 @@ async function queueFrame(artwork, items, signal) {
     if (!artwork.thumbnailCache.has(item.thumbnail)) {
       artwork.thumbnailCache.set(item.thumbnail,
         fetchArtworkImage(item.thumbnail, { width: 80, height: 45, fit: 'contain' }, signal)
-          .then(image => translucentImage(image, 80, 45, 0.65)));
+          .then(image => translucentImage(image, 80, 45, 0.9)));
     }
     return artwork.thumbnailCache.get(item.thumbnail);
   }));
@@ -108,9 +173,9 @@ async function queueFrame(artwork, items, signal) {
     if (!used.has(url)) artwork.thumbnailCache.delete(url);
   }
   const composites = images.flatMap((image, index) => image ? [{ input: image,
-    left: (artwork.chaptered ? 1000 : 0) + 45, top: index * 64 + 7 }] : []);
+    left: (artwork.chaptered ? 1000 : 0) + 45, top: index * 70 + 9 }] : []);
   const currentTitle = chapter >= 0 ? artwork.chapters[chapter].title : artwork.title;
-  const frame = await sharp(queueSvg(displayItems, { chaptered: artwork.chaptered, currentTitle }))
+  const frame = await sharp(queueSvg(displayItems, { chaptered: artwork.chaptered, currentTitle, palette: artwork.palette }))
     .composite(composites).png().toBuffer();
   artwork.chapterIndex = chapter;
   return frame;
@@ -148,25 +213,29 @@ async function createMusicArtwork({ baseUrl, workerId, accessCode, randomCodes =
   const url = workerDashboardUrl(baseUrl, randomCodes ? accessCode : workerId);
   if (!url) throw new Error('STREAM_DASHBOARD_BASE_URL must be an http(s) dashboard URL for Music Mode');
   signal?.throwIfAborted();
-  const [qr, currentThumbnail, avatarImage] = await Promise.all([
-    QRCode.toBuffer(url, { type: 'png', width: 230, margin: 3,
-      errorCorrectionLevel: 'H', color: { dark: '#d9ff62', light: '#17232d' } }),
-    thumbnail ? fetchArtworkImage(thumbnail, { width: 384, height: 216, fit: 'contain' }, signal) : null,
+  const [currentThumbnail, avatarImage] = await Promise.all([
+    thumbnail ? fetchArtworkImage(thumbnail, { width: 800, height: 450, fit: 'contain' }, signal) : null,
     avatarUrl ? fetchArtworkImage(avatarUrl, { width: 48, height: 48 }, signal) : null
   ]);
   signal?.throwIfAborted();
-  const composites = [{ input: qr, left: 385, top: 640 }];
-  if (currentThumbnail) composites.push({ input: await translucentImage(currentThumbnail, 384, 216), left: 308, top: 230 });
+  const palette = await musicPalette(currentThumbnail);
+  const qr = await QRCode.toBuffer(url, { type: 'png', width: 196, margin: 4,
+    errorCorrectionLevel: 'H', color: { dark: '#' + palette[0], light: '#00000000' } });
+  const composites = [{ input: qr, left: 1608, top: 55 }];
+  if (currentThumbnail) {
+    const mask = Buffer.from('<svg width="800" height="450"><rect width="800" height="450" rx="24" fill="white"/></svg>');
+    composites.push({ input: await sharp(currentThumbnail).ensureAlpha().composite([{ input: mask, blend: 'dest-in' }]).png().toBuffer(), left: 96, top: 141 });
+  }
   const avatar = await circularAvatar(avatarImage, 48);
   if (avatar) {
-    const ring = Buffer.from('<svg width="60" height="60"><circle cx="30" cy="30" r="28" fill="#17232d" stroke="#d9ff62" stroke-width="3"/></svg>');
-    composites.push({ input: ring, left: 470, top: 725 });
-    composites.push({ input: avatar, left: 476, top: 731 });
+    const ring = Buffer.from(`<svg width="60" height="60"><circle cx="30" cy="30" r="28" fill="#0c1020" stroke="#${palette[0]}" stroke-width="3"/></svg>`);
+    composites.push({ input: ring, left: 1676, top: 123 });
+    composites.push({ input: avatar, left: 1682, top: 129 });
   }
   const chaptered = Array.isArray(chapters) && chapters.length > 1;
   // Sharp applies resize before composite, regardless of call order. Finish the
   // 1920x1080 design first so every layer shares the same coordinate system.
-  const design = await sharp(musicSvg(url, workerId, title, !!currentThumbnail, chaptered, visualizer))
+  const design = await sharp(musicSvg(url, workerId, title, !!currentThumbnail, chaptered, visualizer, palette))
     .composite(composites).png().toBuffer();
   const image = await sharp(design).resize(width, height).png().toBuffer();
   signal?.throwIfAborted();
@@ -174,7 +243,8 @@ async function createMusicArtwork({ baseUrl, workerId, accessCode, randomCodes =
   try {
     const file = path.join(directory, 'frame.png');
     await fs.writeFile(file, image, { mode: 0o600 });
-    const artwork = { file, directory, url, visualizer, queueStream: new PassThrough({ highWaterMark: 512 * 1024 }),
+    const sky = visualizer ? await createMusicSky(directory, palette) : null;
+    const artwork = { file, directory, url, visualizer, palette, sky, queueStream: new PassThrough({ highWaterMark: 512 * 1024 }),
       title, thumbnail, chapters, chaptered, chapterIndex: -1, getPosition,
       queueItems: [...queue], signal, thumbnailCache: new Map(), queueFrame: null, timer: null };
     artwork.queueFrame = await queueFrame(artwork, queue, signal);

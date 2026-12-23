@@ -15,7 +15,8 @@ function snapshot(manager, now = Date.now()) {
   let position = piece ? manager.positionOf?.(piece) || 0 : 0;
   if (link?.paused && Number.isFinite(link.pausedPositionSec)) position = link.pausedPositionSec;
   let duration = Number.isFinite(piece?.totalDurationSec) && piece.totalDurationSec > 0 ? piece.totalDurationSec : null;
-  const chapter = piece?.musicMode || manager.musicMode ? manager._currentChapter?.(piece, position) : null;
+  const music = manager.musicMode ?? piece?.musicMode ?? false;
+  const chapter = music && piece ? manager._currentChapter?.(piece, position) : null;
   if (chapter && !piece?.isLive) {
     const next = piece.chapters?.[chapter.index + 1];
     const end = next?.startSec ?? duration;
@@ -27,7 +28,7 @@ function snapshot(manager, now = Date.now()) {
   const description = piece?.sourceKind === 'sharetv'
     ? clip(presenceText(safeTitle(piece.programmeDescription)), 128)
     : piece?.sourceKind === 'direct' ? '' : clip(presenceText(piece?.presenceDetails), 128);
-  return { title, description: description.length >= 2 ? description : null, source: ({ jellyfin: 'Jellyfin', youtube: 'YouTube', sharetv: 'ShareTV', twitch: 'Twitch' })[piece?.sourceKind] || 'Other', paused: Boolean(link?.paused), music: Boolean(piece?.musicMode || manager.musicMode),
+  return { title, description: description.length >= 2 ? description : null, source: ({ jellyfin: 'Jellyfin', youtube: 'YouTube', sharetv: 'ShareTV', twitch: 'Twitch' })[piece?.sourceKind] || 'Other', paused: Boolean(link?.paused), music,
     playbackKey: [piece?.queueId || null, piece?.startedAt || null, piece?.startOffsetSec || 0, chapter?.startSec ?? null],
     position, duration: piece?.isLive ? null : duration, hasPiece: Boolean(piece && !piece.isFiller),
     thumbnail: piece?.thumbnail || null, start: now - Math.max(0, position) * 1000 };

@@ -253,6 +253,9 @@ test('dashboard authenticates reads and commands, routes moves/reorders, and fal
   }
   assert.equal((await request('/api/workers/one/actions', { operation: 'set-queue-limit', limit: 250 })).status, 200);
   assert.deepEqual(calls.at(-1), { operation: 'set-queue-limit', payload: { requestedBy: 'dashboard', limit: 250 }, workerId: 'one' });
+  assert.equal((await request('/api/workers/one/actions', { operation: 'set-voice-channel-status', enabled: 'true' })).status, 400);
+  assert.equal((await request('/api/workers/one/actions', { operation: 'set-voice-channel-status', enabled: true })).status, 200);
+  assert.deepEqual(calls.at(-1), { operation: 'set-voice-channel-status', payload: { requestedBy: 'dashboard', enabled: true }, workerId: 'one' });
   const name = await (await request('/api/workers/one/actions', { operation:'set-name', guildId, name:'Movie Night' })).json();
   assert.equal(name.scope,'guild');
   assert.deepEqual(nicknames,['Movie Night']);
@@ -298,7 +301,7 @@ test('dashboard authenticates reads and commands, routes moves/reorders, and fal
   for (const enabled of [undefined, null, 'true', 1]) {
     assert.equal((await publicFetch('/api/public/one/actions', { operation: 'toggle-music-mode', enabled })).status, 400);
   }
-  for (const operation of ['join', 'toggle-overlay', 'set-content-preview', 'set-content-nickname']) {
+  for (const operation of ['join', 'toggle-overlay', 'set-content-preview', 'set-content-nickname', 'set-voice-channel-status', 'apply-voice-channel-status']) {
     assert.equal((await publicFetch('/api/public/one/actions', { operation, enabled: true })).status, 403);
   }
   const scopedClear = await (await publicFetch('/api/public/one/actions', { operation: 'clear-queue' })).json();

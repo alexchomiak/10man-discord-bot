@@ -607,3 +607,18 @@ test('Twitch presence publishes broadcast title, streamer/category, safe artwork
   assert.equal(packets.at(-1).d.activities.length, 1);
   assert.equal(ytdlpPresence({ extractor: 'twitch:stream', uploader: 'Streamer' }).presenceDetails, 'Streamer');
 });
+
+test('switching mode while paused overrides the previous writer and retains Open Player', t => {
+  const { manager, packets, sync } = fixture(t);
+  manager.voiceLink.paused = true;
+  manager.voiceLink.pausedSession = { title: 'Mix', musicMode: true, sourceKind: 'youtube' };
+  for (const music of [true, false, true]) {
+    manager.musicMode = music;
+    sync();
+    const activities = packets.at(-1).d.activities;
+    assert.equal(activities.length, 1);
+    assert.equal(activities[0].type, music ? 2 : 3);
+    assert.equal(activities[0].state, 'YouTube - Paused');
+    assert.deepEqual(activities[0].buttons, ['Open Player']);
+  }
+});

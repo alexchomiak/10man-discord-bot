@@ -4,6 +4,8 @@ const { resolveSource, jellyfinResolved } = require('./sources');
 const { createJellyfinCatalog, isJellyfinId } = require('../jellyfinCatalog');
 const { WorkerChannelDiscovery, canJoinChannel } = require('../workerChannels');
 const { M } = require('./messages');
+const { applyVoiceChannelStatus } = require('./voiceChannelStatus');
+const { benchmarkDownloadUrl, benchmarkOptions } = require('./jellyfinBenchmark');
 
 class StreamControl {
   constructor({ streamManager, config, client, sourceResolver = resolveSource, jellyfinCatalog = createJellyfinCatalog() }) {
@@ -23,7 +25,8 @@ class StreamControl {
       musicMode: this.streamManager.musicMode === true,
       contentAwareImagePreview: this.streamManager.contentAwareImagePreview === true,
       contentSnapshotPreview: this.streamManager.contentSnapshotPreview === true,
-      deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true, ...extra };
+      deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true,
+      deriveVoiceChannelStatus: this.streamManager.deriveVoiceChannelStatus === true, ...extra };
   }
 
   // Broker responses cross a JSON boundary. StreamManager results also carry
@@ -95,6 +98,12 @@ class StreamControl {
       case 'diagnostics-stop': return this.streamManager.appDiagnostics.stop();
       case 'diagnostics-read': return this.streamManager.appDiagnostics.read();
       case 'diagnostics-benchmark': {
+        if (!benchmarkOptions(payload)) return { ok: false, message: 'Invalid benchmark options.' };
+        if (payload.source !== undefined) {
+          const source = benchmarkDownloadUrl(payload.source, payload.itemId);
+          if (!source) return { ok: false, message: 'Provide a valid Jellyfin download URL.' };
+          return this.streamManager.benchmarkJellyfin(source, payload);
+        }
         if (!isJellyfinId(payload.itemId) || !this.jellyfinCatalog.enabled) return { ok: false, message: 'Provide a Jellyfin movie or episode ID.' };
         const item = await this.jellyfinCatalog.item(payload.itemId);
         if (!['Movie', 'Episode'].includes(item.type)) return { ok: false, message: 'Select a playable item.' };
@@ -160,6 +169,12 @@ class StreamControl {
         const r = this.streamManager.setContentPreview(payload.enabled, payload.snapshotEnabled);
         return this._result(r.ok === true, r.message || 'Preview mode updated.', { detail: { enabled: r.enabled, snapshotEnabled: r.snapshotEnabled } });
       }
+      case 'apply-voice-channel-status': return applyVoiceChannelStatus(this.client, payload);
+      case 'set-voice-channel-status': {
+        if (typeof payload.enabled !== 'boolean') return this._result(false, 'Enabled must be a boolean.');
+        const r = this.streamManager.setVoiceChannelStatus(payload.enabled);
+        return this._result(true, `Voice channel status ${r.enabled ? 'on' : 'off'}.`);
+      }
       case 'set-content-nickname': {
         if (typeof payload.enabled !== 'boolean') return this._result(false, 'Enabled must be a boolean.');
         const r = this.streamManager.setContentNickname(payload.enabled);
@@ -190,7 +205,8 @@ class StreamControl {
           musicMode: this.streamManager.musicMode === true,
           contentAwareImagePreview: this.streamManager.contentAwareImagePreview === true,
           contentSnapshotPreview: this.streamManager.contentSnapshotPreview === true,
-          deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true };
+          deriveNicknameFromContent: this.streamManager.deriveNicknameFromContent === true,
+          deriveVoiceChannelStatus: this.streamManager.deriveVoiceChannelStatus === true };
       }
       case 'reorder': {
         const r = await this.streamManager.reorderQueue(payload.ids, payload.expectedVoice);

@@ -18,7 +18,7 @@ const { requiredScope, redactApiData, routeScope, commandScope, allowed, execute
 
 const WORKER_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const DISCORD_ID = /^\d{17,20}$/;
-const ACTIONS = new Set(['play', 'queue-jellyfin', 'join', 'move', 'stop', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'clear-queue', 'set-content-nickname', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality', 'set-name']);
+const ACTIONS = new Set(['play', 'queue-jellyfin', 'join', 'move', 'stop', 'skip', 'scrub', 'seek', 'pause', 'resume', 'catchup', 'toggle-overlay', 'toggle-music-mode', 'reorder', 'remove-queued', 'clear-queue', 'set-content-nickname', 'set-voice-channel-status', 'set-content-preview', 'set-queue-limit', 'set-queue-gap', 'set-video-quality', 'set-name']);
 const PUBLIC_ACTIONS = new Set(['toggle-music-mode', 'play', 'queue-jellyfin', 'skip', 'scrub', 'seek', 'pause', 'resume', 'reorder', 'remove-queued', 'clear-queue']);
 const ACCESS_CODE = /^[a-z]{6}$/;
 const MAX_REORDER_ITEMS = 1000;
@@ -341,6 +341,12 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           : req.method === 'POST' ? 'diagnostics-start' : req.method === 'DELETE' ? 'diagnostics-stop' : null;
         if (!operation) return json(res, 405, { error: 'Method not allowed.' });
         const body = req.method === 'POST' ? await readBody(req) : {};
+        if (kind === 'benchmark' && (body?.source !== undefined || body?.stage && body.stage !== 'full' || body?.audioIndex !== undefined)) {
+          if (!broker.getWorker(workerId)?.capabilities?.includes('benchmark-stages')) return json(res, 409, { error: 'Worker needs the updated benchmark implementation.' });
+          if (body?.source !== undefined && (!allowed(apiPrincipal, 'playback') || !allowed(apiPrincipal, 'workers'))) {
+            return json(res, 403, { error: 'Playback and worker permissions required for an explicit source URL.' });
+          }
+        }
         try {
           const result = await broker.request(operation, body, workerId);
           log(`[app-api] key=${apiPrincipal.id} worker=${workerId} command=${operation}`);
@@ -557,6 +563,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
           videoQuality: online.get(id)?.videoQuality || null,
           musicMode: online.get(id)?.musicMode === true,
           deriveNicknameFromContent: online.get(id)?.deriveNicknameFromContent === true,
+          deriveVoiceChannelStatus: online.get(id)?.deriveVoiceChannelStatus === true,
           contentAwareImagePreview: online.get(id)?.contentAwareImagePreview === true,
           contentSnapshotPreview: online.get(id)?.contentSnapshotPreview === true,
           availableChannels: availableFor(online.get(id)),
@@ -630,7 +637,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (operation === 'set-video-quality' && (!Number.isInteger(body.height) || body.height < 1 || body.height > 4320 || !Number.isInteger(body.bitrateKbps) || body.bitrateKbps < 1 || body.bitrateKbps > 100000)) return json(res, 400, { error: 'Invalid video resolution or bitrate.' });
         if (operation === 'set-queue-gap' && (!Number.isInteger(body.seconds) || body.seconds < 0 || body.seconds > 300)) return json(res, 400, { error: 'Between-video interval must be an integer from 0 to 300 seconds.' });
         if (operation === 'set-queue-limit' && (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 1000)) return json(res, 400, { error: 'Queue limit must be an integer from 1 to 1000.' });
-        if (['set-content-nickname', 'set-content-preview'].includes(operation) && typeof body.enabled !== 'boolean') {
+        if (['set-content-nickname', 'set-voice-channel-status', 'set-content-preview'].includes(operation) && typeof body.enabled !== 'boolean') {
           return json(res, 400, { error: 'Enabled must be a boolean.' });
         }
         if (operation === 'set-content-preview' && body.snapshotEnabled !== undefined && typeof body.snapshotEnabled !== 'boolean') return json(res, 400, { error: 'Snapshot enabled must be a boolean.' });
@@ -640,7 +647,7 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (operation === 'set-video-quality') { payload.height = body.height; payload.bitrateKbps = body.bitrateKbps; }
         if (operation === 'set-queue-limit') payload.limit = body.limit;
         if (operation === 'set-queue-gap') payload.seconds = body.seconds;
-        if (['set-content-nickname', 'set-content-preview'].includes(operation)) payload.enabled = body.enabled;
+        if (['set-content-nickname', 'set-voice-channel-status', 'set-content-preview'].includes(operation)) payload.enabled = body.enabled;
         if (operation === 'set-content-preview' && body.snapshotEnabled !== undefined) payload.snapshotEnabled = body.snapshotEnabled;
         if (['play', 'join', 'move', 'queue-jellyfin'].includes(operation)) {
           const targetGuild = scopedWorker ? scopedWorker.status?.guildId : body.guildId;

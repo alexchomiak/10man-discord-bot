@@ -299,3 +299,36 @@ test('broker rejects failed command sends immediately and clears pending request
   await assert.rejects(broker.request('list-channels', {}, 'one'), /command delivery failed/);
   assert.equal(broker.pending.size, 0);
 });
+
+test('broker coordinates worker voice statuses and acknowledges cleanup before a worker leaves', async t => {
+  const broker = new StreamBroker({ host: '127.0.0.1', port: 0, secret: 'test-secret', log: () => {} });
+  await once(broker.start(), 'listening');
+  const guildId = '555555555555555555', channelId = '666666666666666666';
+  let channelStatus = 'Original';
+  const manager = { deriveVoiceChannelStatus: false, client: { user: { id: '111111111111111111' } },
+    config: { dashboardAccessCode: 'abcdef' },
+    status: () => ({ guildId, channelId, voiceJoinedAt: 1, alive: true, inChannel: true, current: { title: 'Movie' } }) };
+  const worker = new StreamBrokerClient({ url: `ws://127.0.0.1:${broker.port}`, secret: 'test-secret', workerId: 'one',
+    streamManager: manager, log: () => {}, control: { execute: async (operation, payload) => {
+      if (operation === 'apply-voice-channel-status') {
+        const previous = channelStatus;
+        channelStatus = payload.value;
+        return { ok: true, previous };
+      }
+      return { ok: true, availableChannels: [] };
+    } } });
+  t.after(async () => { worker.close(); await broker.close(); });
+  worker.start();
+  await until(() => broker.getWorker('one'));
+  assert.equal(channelStatus, 'Original');
+  manager.deriveVoiceChannelStatus = true;
+  worker._publishStatus();
+  await until(() => channelStatus === '📺 Movie');
+  assert.equal(broker.getWorker('one').deriveVoiceChannelStatus, true);
+  await worker.releaseVoiceStatus({ guildId, channelId });
+  assert.equal(channelStatus, 'Original');
+  assert.equal(broker.getWorker('one').status.alive, true);
+  worker._publishStatus();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(channelStatus, 'Original');
+});

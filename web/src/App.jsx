@@ -218,6 +218,7 @@ function WorkerSettings({ worker, action, busy }) {
   const panel = useRef(null);
   const switchRef = useRef(null);
   const enabled = worker.deriveNicknameFromContent === true;
+  const voiceStatusEnabled = worker.deriveVoiceChannelStatus === true;
   const previewEnabled = previewPending?.aware ?? (worker.contentAwareImagePreview === true);
   const snapshotEnabled = previewPending?.snapshot ?? (worker.contentSnapshotPreview === true);
   const disabled = !worker.online || busy || pending;
@@ -377,6 +378,14 @@ function WorkerSettings({ worker, action, busy }) {
           disabled={disabled} onClick={() => toggle('set-content-nickname', !enabled)}><span /></button>
       </div>
       <p id={`${panelId}-description`}>Uses the current title as this bot’s server nickname. Turning off keeps the last nickname.</p>
+      <div className="worker-setting-row">
+        <label id={`${panelId}-voice-status-label`} htmlFor={`${panelId}-voice-status-switch`}>Content-aware voice channel status</label>
+        <button id={`${panelId}-voice-status-switch`} type="button" role="switch"
+          className="worker-setting-switch" aria-labelledby={`${panelId}-voice-status-label`} aria-checked={voiceStatusEnabled}
+          aria-describedby={`${panelId}-voice-status-description`} aria-busy={pending || busy || undefined}
+          disabled={disabled} onClick={() => toggle('set-voice-channel-status', !voiceStatusEnabled)}><span /></button>
+      </div>
+      <p id={`${panelId}-voice-status-description`}>Shows playing titles under the Discord channel name and coordinates with other enabled workers.</p>
       <div className="worker-setting-row">
         <label id={`${panelId}-preview-label`} htmlFor={`${panelId}-preview-switch`}>Content Aware Image Preview</label>
         <button id={`${panelId}-preview-switch`} type="button" role="switch"

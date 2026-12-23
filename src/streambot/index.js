@@ -219,6 +219,7 @@ async function shutdown(reason, exitCode = 0) {
   try {
     await closeWebhook();
   } catch (e) {}
+  try { await brokerClient.releaseVoiceStatus(streamManager.voiceLink); } catch (e) {}
   try { brokerClient.close(); } catch (e) {}
   try {
     await streamManager.stop();

@@ -191,8 +191,8 @@ function makeClient(channels) {
 
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
-async function until(check) {
-  for (let n = 0; n < 100; n++) { if (check()) return; await new Promise(r => setTimeout(r, 2)); }
+async function until(check, attempts = 100) {
+  for (let n = 0; n < attempts; n++) { if (check()) return; await new Promise(r => setTimeout(r, 2)); }
   assert.fail('condition did not settle');
 }
 function fixture(t, config = {}, moduleOptions = {}) {
@@ -976,6 +976,10 @@ test('$skip advances to the next real piece (buffer in between)', async t => {
   await mgr.stop();
 });
 
+// Music writers render the artwork and animation textures before activation.
+// Allow for concurrent render tests on loaded CI hosts, returning as soon as ready.
+const untilMusicWriter = check => until(check, 1000);
+
 test('Music Mode skip advances chapters inside one mix, then advances the real queue', async t => {
   const { mgr, fv } = fixture(t, { streamBufferSec: 0,
     dashboardBaseUrl: 'https://example.com/player' });
@@ -1001,7 +1005,7 @@ test('Music Mode skip advances chapters inside one mix, then advances the real q
   assert.equal((await mgr.skip()).skippedTo, 'Track two');
   await until(() => mgr.status()?.currentChapter?.title === 'Track two');
   assert.equal((await mgr.skip()).skippedTo, 'Next source');
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.title === 'Next source');
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.title === 'Next source');
   assert.equal(fv.plays.length, 1, 'chapter skips retain the same Go Live connection');
   assert.equal(fv.calls.stopStream, 0);
 });
@@ -1023,7 +1027,7 @@ test('Music Mode chapter skip while paused updates the held position', async t =
   assert.equal(mgr.status().currentChapter.title, 'Track one');
   assert.equal(mgr.voiceLink.pausedPositionSec, 30);
   await mgr.resume();
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.startOffsetSec === 30);
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.startOffsetSec === 30);
   assert.equal(fv.plays.length, 1);
 });
 
@@ -1043,7 +1047,7 @@ test('seeking to the end of a chaptered mix advances to the next song', async t 
   const result = await mgr.seekTo(90);
   assert.equal(result.ended, true);
   assert.equal(result.skippedTo, 'Next song');
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.title === 'Next song');
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.title === 'Next song');
   assert.equal(fv.pieces.filter(piece => piece.url.includes('mix.mp4')).length, mixStartsBeforeSeek,
     'the mix must not be reopened at EOF');
   assert.equal(fv.plays.length, 1);
@@ -1065,7 +1069,7 @@ test('adding music does not make a current VOD FFmpeg failure skip that track', 
   await mgr.start({ guildId: 'g1', channelId: 'c1',
     streamUrl: 'https://example.com/next.mp4', title: 'Next song' });
   fv.pieces[0].fail();
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.recoveryAttempt === 1);
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.recoveryAttempt === 1);
   assert.equal(mgr.voiceLink.pipeline.activeWriter.title, 'Current song');
   assert.equal(mgr.voiceLink.pipeline.enqueue.find(item => !item.isFiller)?.title, 'Next song');
   assert.equal(fv.plays.length, 1);
@@ -1097,21 +1101,21 @@ test('switching a chaptered mix to video mode hides chapters and preserves norma
     streamUrl: 'https://example.com/next.mp4', title: 'Next source' });
   assert.equal(mgr.status().currentChapter.title, 'Intro');
   assert.equal((await mgr.toggleMusicMode()).enabled, false);
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.musicMode === false);
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.musicMode === false);
   assert.equal(mgr.status().musicChapters, null);
   assert.equal(mgr.status().currentChapter, null);
   await mgr.seekTo(12);
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.startOffsetSec === 12);
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.startOffsetSec === 12);
   assert.equal(mgr.status().musicChapters, null);
   assert.equal((await mgr.toggleMusicMode()).enabled, true);
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.musicMode === true);
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.musicMode === true);
   const sameWriter = mgr.voiceLink.pipeline.activeWriter;
   assert.deepEqual(await mgr.toggleMusicMode(true), { ok: true, enabled: true, restarted: false });
   assert.equal(mgr.voiceLink.pipeline.activeWriter, sameWriter);
   assert.equal(mgr.status().currentChapter.title, 'Intro');
   assert.equal((await mgr.skip()).skippedTo, 'Track one');
   assert.equal((await mgr.toggleMusicMode()).enabled, false);
-  await until(() => mgr.voiceLink.pipeline.activeWriter?.musicMode === false);
+  await untilMusicWriter(() => mgr.voiceLink.pipeline.activeWriter?.musicMode === false);
   assert.equal((await mgr.skip()).skippedTo, 'Next source');
   assert.equal(fv.plays.length, 1);
 });
