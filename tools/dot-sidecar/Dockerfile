@@ -10,6 +10,7 @@ RUN printf '%s\n' 'path-exclude=/usr/share/man/*' 'path-exclude=/usr/share/doc/*
 RUN rm -rf /usr/lib/chromium/libVkLayer_khronos_validation.so /usr/lib/chromium/libVkICD_mock_icd.so /usr/lib/*/dri /usr/lib/*/libgallium* /usr/lib/*/libLLVM* /usr/lib/*/libz3.so* \
  && install -d -m 1777 /tmp/.X11-unix && install -d -m 700 -o dot -g dot /tmp/dot-runtime
 FROM scratch
+LABEL io.chomirack.sidecar.description="Dot browser, call controls and two-way audio relay"
 COPY --from=base / /
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 ENV HOME=/home/dot DISPLAY=:90 XDG_RUNTIME_DIR=/tmp/dot-runtime

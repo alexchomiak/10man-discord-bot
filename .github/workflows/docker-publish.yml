@@ -107,13 +107,13 @@ jobs:
         if: steps.dot_changes.outputs.changed == 'true'
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE_NAME }}
+          images: ${{ env.IMAGE_NAME }}-sidecar
           flavor: latest=false
           tags: |
-            type=raw,value=dot-latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-            type=ref,event=branch,prefix=dot-branch-,enable=${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
-            type=ref,event=pr,prefix=dot-pr-
-            type=sha,prefix=dot-sha-
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=ref,event=branch,prefix=branch-,enable=${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
+            type=ref,event=pr
+            type=sha
 
       - name: Build and push Dot sidecar
         id: dot_build

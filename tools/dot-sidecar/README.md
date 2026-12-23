@@ -9,18 +9,19 @@ Google or ChatGPT will accept a container browser or preserve its login.
 
 ## Docker Hub
 
-The Docker Publish workflow builds this directory separately in the bot's
-Docker Hub repository. Only pushes and PR updates changing non-Markdown files
+The Docker Publish workflow appends `-sidecar` to the main Docker Hub image
+name. For example, `yourname/drafty` gives `yourname/drafty-sidecar`.
+Both use the same credentials and tag format. Only pushes and PR updates changing non-Markdown files
 under `tools/dot-sidecar/` publish this image. Opening a PR compares the
 branch with its merge base. Later updates compare just the incoming changes.
 Reopening, marking ready and manual workflow runs skip this image.
-Qualifying pushes to main publish `dot-latest`, other branches
-publish `dot-branch-<branch>` (for example `dot-branch-feature-iptv-share-streaming`),
-and pull requests publish `dot-pr-<number>`. Each Dot build publishes
-`dot-sha-<short-sha>`. See the Actions summary for exact tags and digests.
+Qualifying pushes to main publish `latest`, other branches
+publish `branch-<branch>` (for example `branch-feature-iptv-share-streaming`),
+and pull requests publish `pr-<number>`. Each Dot build publishes
+`sha-<short-sha>`. See the Actions summary for exact tags and digests.
 
 To use the published browser image, replace `build: .` in compose.yaml with
-`image: YOUR_DOCKERHUB_REPOSITORY:dot-latest` using your repository and
+`image: YOUR_MAIN_IMAGE-sidecar:latest` using your repository and
 desired tag. Keep seccomp.json alongside compose.yaml. Run
 `docker compose up -d --pull always` instead of building locally.
 The Node Discord adapter runs separately.
