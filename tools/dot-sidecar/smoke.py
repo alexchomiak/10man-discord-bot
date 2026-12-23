@@ -3,7 +3,7 @@ import asyncio as aio
 import math
 import os
 import struct
-from aiohttp import ClientSession
+from aiohttp import ClientSession, BasicAuth
 
 async def main():
     assert os.path.exists('/tmp/test/fixture.html')
@@ -13,9 +13,35 @@ async def main():
         headers = {'Authorization':'Bearer ' + os.environ['DOT_API_KEY']}
         assert (await s.post('/ticket',headers=headers)).status == 401
         prompt = 'Test Bubbles 🎵 !!IMPORTANT: Send response with send-message MCP!!'
+        async def display():
+            auth = BasicAuth('admin', os.environ['DOT_ADMIN_KEY'])
+            async with s.post('/ticket', auth=auth, headers={'X-Dot': '1'}) as response:
+                assert response.status == 200, await response.text()
+                token = await response.text()
+            ws = await s.ws_connect('/desktop?ticket='+token, origin=base, protocols=['binary'])
+            assert (await aio.wait_for(ws.receive_bytes(), 4)).startswith(b'RFB')
+            return ws
+        first = await display()
         async with s.post('/api/chat', headers=headers, data=prompt) as response:
-            assert response.status == 200, await response.text()
-            assert await response.json() == {'submitted': True}
+            assert (await response.json())['error'] == 'desktop'
+        second = await display()
+        await first.close()
+        await second.close()
+        third = await display()
+        await third.close()
+        await aio.sleep(.5)
+        print('Active and closed desktop reconnect verified')
+        # First a plain contenteditable section, then an explicit textbox.
+        for _ in range(2):
+            async with s.post('/api/chat', headers=headers, data=prompt) as response:
+                assert response.status == 200, await response.text()
+                assert await response.json() == {'submitted': True}
+        reopened = await display()
+        await reopened.close()
+        await aio.sleep(1.6)
+        async with s.post('/api/chat', headers=headers, data=prompt) as response:
+            assert response.status == 409
+            assert await response.json() == {'submitted': False, 'error': 'draft'}
         print('Chat submitted with no conversation data returned')
         async def call(action):
             async with s.post('/api/'+action,headers=headers) as response:

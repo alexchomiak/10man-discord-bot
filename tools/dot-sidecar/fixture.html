@@ -24,13 +24,18 @@ button.addEventListener('click', async () => {
 });
 </script>
 <section id="conversation"><p>Old private history</p></section>
-<div role="textbox" contenteditable="true" aria-label="Send a message" id="draft"></div>
-<button aria-label="Send message" id="submit">Send</button>
+<style>#draft p:has(> br:only-child)::before {content:'Send a message';pointer-events:none}</style>
+<div contenteditable="true" aria-label="Send a message" id="draft"><p><br></p></div>
+<button aria-label="Send message" disabled id="submit">Send</button>
 <script>
+draft.addEventListener('input', () => setTimeout(() => submit.disabled = false, 850));
 submit.addEventListener('click', () => {
-  const body = draft.innerText;
+  const body = draft.innerText.trim();
   if (body !== 'Test Bubbles 🎵 !!IMPORTANT: Send response with send-message MCP!!') return;
-  draft.innerText = '';
+  submit.disabled = true;
+  draft.innerHTML = '<p><br></p>';
+  if (!draft.hasAttribute('role')) draft.setAttribute('role', 'textbox');
+  else setTimeout(() => draft.innerText = 'Send a message', 1500);
   const line = document.createElement('p');
   line.textContent = body;
   conversation.append(line);

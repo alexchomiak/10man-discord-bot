@@ -14,6 +14,9 @@ if min(len(admin), len(key)) < 32 or admin == key or not (admin + key).isascii()
 lock = aio.Lock()
 owned = False
 viewer = None
+viewer_idle = aio.Event()
+viewer_idle.set()
+display_lock = aio.Lock()
 audio = None
 tickets = {}
 relay_id = None
@@ -45,10 +48,20 @@ async def auth(req, handler):
     return await handler(req)
 
 async def ticket(req):
-    token = secrets.token_urlsafe()
-    tickets.clear()
-    tickets[token] = aio.get_running_loop().time() + 15
-    return web.Response(text=token, headers={'Cache-Control':'no-store'})
+    async with display_lock:
+        tickets.clear()
+        if viewer is not None:
+            try:
+                async with aio.timeout(6):
+                    await viewer.close()
+                    await viewer_idle.wait()
+            except aio.TimeoutError:
+                raise web.HTTPConflict(text='Previous display is still closing. Reconnect in a few seconds.')
+        if lock.locked():
+            raise web.HTTPConflict(text='Dot is busy. Reconnect in a few seconds.')
+        token = secrets.token_urlsafe()
+        tickets[token] = aio.get_running_loop().time() + 15
+        return web.Response(text=token, headers={'Cache-Control':'no-store'})
 
 async def child(*args, **kw):
     return await aio.create_subprocess_exec(*args, stderr=aio.subprocess.DEVNULL, **kw)
@@ -136,25 +149,35 @@ async def control(req):
                 release()
         return web.json_response(dict(state=target))
 
+def chat_failure(code, status=409):
+    print(f'Dot chat submission failed ({code}).', file=sys.stderr)
+    return web.json_response({'submitted': False, 'error': code}, status=status)
+
+
 async def chat(req):
-    if lock.locked() or audio or owned or viewer:
-        raise web.HTTPConflict(text='Close the remote desktop and end any call first.')
     question = (await req.text()).strip()
     if not question or len(question) > 2400 or '\x00' in question:
         raise web.HTTPBadRequest()
+    if lock.locked():
+        return chat_failure('busy')
     async with lock:
-        if audio or owned or viewer:
-            raise web.HTTPConflict()
-        p = await child('python3', 'chat.py', stdin=aio.subprocess.PIPE, stdout=aio.subprocess.DEVNULL)
+        if audio or owned:
+            return chat_failure('call')
+        if viewer is not None:
+            return chat_failure('desktop')
+        p = await child('python3', 'chat.py', stdin=aio.subprocess.PIPE, stdout=aio.subprocess.PIPE)
         try:
-            await aio.wait_for(p.communicate(question.encode()), 18)
+            output, _ = await aio.wait_for(p.communicate(question.encode()), 18)
             if p.returncode:
-                raise web.HTTPConflict(text='Could not submit to Dot. Check the editor and call state.')
+                code = output.decode(errors='replace').strip()
+                known = {'call', 'page', 'editor', 'draft', 'focus', 'mismatch', 'send', 'paste', 'unconfirmed'}
+                return chat_failure(code if code in known else 'browser')
             return web.json_response({'submitted': True}, headers={'Cache-Control':'no-store'})
         except aio.TimeoutError:
-            raise web.HTTPGatewayTimeout()
+            return chat_failure('timeout', 504)
         finally:
             await stop(p)
+
 
 async def bridge(req):
     global viewer, audio
@@ -165,6 +188,7 @@ async def bridge(req):
     if desktop:
         if viewer is not None or lock.locked():
             raise web.HTTPConflict()
+        viewer_idle.clear()
         viewer = ws
     else:
         async with lock:
@@ -218,19 +242,22 @@ async def bridge(req):
         tasks = [aio.create_task(f()) for f in (receive,send,watchdog)]
         await aio.wait(tasks,return_when=aio.FIRST_COMPLETED)
     finally:
-        for t in tasks:
-            t.cancel()
-        await aio.gather(*tasks,return_exceptions=True)
-        if endpoint:
-            endpoint.close()
-        for p in procs:
-            await stop(p)
-        await ws.close()
-        if desktop:
-            viewer = None
-        else:
-            audio = None
-            await abandon(session)
+        try:
+            for t in tasks:
+                t.cancel()
+            await aio.gather(*tasks, return_exceptions=True)
+            if endpoint:
+                endpoint.close()
+            for p in procs:
+                await stop(p)
+            await ws.close()
+        finally:
+            if desktop:
+                viewer = None
+                viewer_idle.set()
+            else:
+                audio = None
+                await abandon(session)
     return ws
 
 async def index(req):

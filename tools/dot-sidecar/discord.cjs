@@ -173,6 +173,26 @@ async function connect(bot, { owner, guildId, key, base, botId }, join = joinVoi
   return leave;
 }
 
+function chatFailure(status, code) {
+  if (status === 401 || status === 403) return 'The Dot sidecar rejected authentication.';
+  if (status === 404) return 'The Dot sidecar chat endpoint is missing. Check the image version.';
+  const errors = {
+    desktop: 'Close the remote Dot desktop before asking me here.',
+    busy: 'Dot is busy. Try again shortly.',
+    call: 'End the Dot call before using chat.',
+    page: 'I couldn’t recognize the open Dot page.',
+    editor: 'I couldn’t identify a single message editor on the Dot page.',
+    draft: 'The Dot editor has an unsent draft. I left it untouched.',
+    focus: 'I couldn’t focus the Dot editor.',
+    mismatch: 'The pasted question didn’t match. I left the draft unsent.',
+    paste: 'The question didn’t reach the Dot editor.',
+    send: 'I couldn’t identify an enabled Send button. Check the Dot draft.',
+    unconfirmed: 'I clicked Send but couldn’t confirm delivery. Check Dot before retrying.',
+    timeout: 'Dot timed out. Check the conversation before retrying.'
+  };
+  return Object.hasOwn(errors, code) ? errors[code] : 'Dot could not confirm submission. Check the sidecar logs.';
+}
+
 function attachChat(bot, { owner, guildId, key, base }, ipc = process, post = fetch) {
   const pending = new Map();
   let busy = false;
@@ -198,16 +218,21 @@ function attachChat(bot, { owner, guildId, key, base }, ipc = process, post = fe
     const timer = setTimeout(() => pending.delete(message.id), 300000);
     timer.unref();
     pending.set(message.id, { channelId: message.channelId, timer });
+    let failure = 'I couldn’t reach the Dot sidecar. Check the connection before retrying.';
     try {
       void message.channel.sendTyping().catch(() => {});
       const response = await post(new URL('/api/chat', base), {
         method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'text/plain;charset=UTF-8' },
         body: prompt, signal: AbortSignal.timeout(23000), redirect: 'error'
       });
-      if (!response.ok || !(await response.json()).submitted) throw Error();
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body?.submitted !== true) {
+        failure = chatFailure(response.status, body?.error);
+        throw Error();
+      }
     } catch {
       clearTimeout(timer);
-      if (pending.delete(message.id)) await notify('Could not confirm submission. Close the Dot desktop and check for an active call or draft.');
+      if (pending.delete(message.id)) await notify(failure);
     } finally { busy = false; }
   }
   async function send({ guildId: server, userId, channelId, replyToMessageId, payload }) {
@@ -264,7 +289,7 @@ async function main() {
   await bot.login(config.token);
 }
 
-module.exports = { relay, configure, connect, startupMessage, attachChat };
+module.exports = { relay, configure, connect, startupMessage, attachChat, chatFailure };
 if (require.main === module) main().catch(error => {
   console.error(startupMessage(error, 'login'));
   process.exit(1);

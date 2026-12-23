@@ -14,7 +14,7 @@ FROM scratch
 LABEL io.chomirack.sidecar.description="Dot browser, call controls and two-way audio relay"
 COPY --from=base / /
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ENV HOME=/home/dot DISPLAY=:90 XDG_RUNTIME_DIR=/tmp/dot-runtime
+ENV HOME=/home/dot XDG_RUNTIME_DIR=/tmp/dot-runtime
 USER dot
 WORKDIR /opt/dot
 COPY *.py *.sh *.html seccomp.json ./

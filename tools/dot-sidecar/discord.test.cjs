@@ -208,3 +208,13 @@ test('owner mention goes to Dot and MCP sends a scoped single-use reply as Bubbl
   await assert.rejects(post({}), /delivery/);
   assert.equal(sent.length, 2);
 });
+
+test('submission errors distinguish causes without relaying raw responses', () => {
+  const { chatFailure } = require('./discord.cjs');
+  assert.match(chatFailure(409, 'desktop'), /desktop/);
+  assert.match(chatFailure(409, 'editor'), /editor/);
+  assert.match(chatFailure(409, 'draft'), /unsent draft/);
+  assert.match(chatFailure(401), /authentication/);
+  assert.match(chatFailure(404), /image version/);
+  assert.doesNotMatch(chatFailure(500, 'private data'), /private data/);
+});
