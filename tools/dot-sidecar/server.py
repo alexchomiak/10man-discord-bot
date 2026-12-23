@@ -3,6 +3,7 @@ import os
 import socket
 import secrets
 import signal
+import sys
 from pathlib import Path
 from aiohttp import web, WSMsgType, BasicAuth
 
@@ -69,7 +70,7 @@ async def ui(action='status'):
         result = await aio.wait_for(p.stdout.readline(), 5)
         return result.decode().strip() or 'unavailable'
     except aio.TimeoutError:
-        return 'unavailable'
+        return 'scan-timeout'
     finally:
         await stop(p)
 
@@ -104,8 +105,17 @@ async def control(req):
         if action == 'end' and session and session != relay_id:
             return web.json_response(dict(state=state))
         target = 'active' if action == 'start' else 'idle'
-        if state not in ('active','idle') or (state == 'active' and not owned):
-            raise web.HTTPConflict(text='Check the browser for login, a manual call or missing controls.')
+        if state == 'active' and not owned:
+            raise web.HTTPConflict(text='A manual call is active. End it in the browser first.')
+        if state not in ('active','idle'):
+            reasons = {
+                'missing-page': 'Open the Dots page in Chromium.',
+                'missing-name': 'Dots page found. Check that DOT_NAME matches the open Dot.',
+                'missing-button': 'Dot found. No enabled call button was recognized.',
+                'ambiguous': 'Cannot identify one call control. Keep only one Dot open.',
+                'scan-timeout': 'Reading browser controls timed out.',
+            }
+            raise web.HTTPConflict(text=reasons.get(state, 'Could not read Chromium accessibility controls.'))
         if state != target:
             if action == "end" and audio is not None:
                 await audio.close()
@@ -206,6 +216,28 @@ async def bridge(req):
 async def index(req):
     return web.FileResponse('index.html', headers={'X-Frame-Options':'DENY','Cache-Control':'no-store'})
 
+async def browser_diagnostics(stream):
+    # Chromium stderr may include private page content and URLs. Only relay
+    # known failure categories, and keep draining even for long log lines.
+    hints = {
+        'failed to move to new namespace': 'Chromium namespace denied. Check Docker seccomp and host user namespace support.',
+        'no usable sandbox': 'Chromium sandbox unavailable. Check Docker seccomp and host user namespace support.',
+        'suid sandbox': 'Chromium sandbox helper failed. Check host restrictions.',
+        'processsingleton': 'Chromium cannot lock /profile. Check for another instance or a stale lock and verify UID 1000 can write.',
+        'profile appears to be in use': 'Chromium profile already in use. Check for another container using /profile.',
+        'cannot create default profile directory': 'Chromium cannot create its profile. Check /profile permissions for UID 1000.',
+        'missing x server': 'Chromium cannot reach Xvfb. Check DISPLAY and Xvfb startup.',
+        'no space left on device': 'Chromium storage exhausted. Check /profile, /tmp and /dev/shm.',
+    }
+    tail = ''
+    while chunk := await stream.read(8192):
+        text = tail + chunk.decode(errors='replace').lower()
+        for marker, message in list(hints.items()):
+            if marker in text:
+                print(message, file=sys.stderr)
+                del hints[marker]
+        tail = text[-64:]
+
 async def main():
     app = web.Application(middlewares=[auth])
     app.add_routes([web.get('/',index),web.static('/vnc','/opt/novnc'),web.post('/ticket',ticket),
@@ -213,18 +245,29 @@ async def main():
                     web.get('/api/status',control),web.post('/api/{action:start|end}',control)])
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
     await runner.setup()
-    browser = await child('chromium','--disable-gpu','--no-first-run','--no-default-browser-check',
+    browser = await aio.create_subprocess_exec('chromium','--disable-gpu','--no-first-run','--no-default-browser-check',
                           '--force-renderer-accessibility=complete','--user-data-dir=/profile',
                           '--window-size=1280,800','--window-position=0,0',
-                          '--app=https://chatgpt.com/dots/')
+                          '--app=https://chatgpt.com/dots/', stderr=aio.subprocess.PIPE)
+    diagnostics = aio.create_task(browser_diagnostics(browser.stderr))
     done = aio.Event()
     for sig in (signal.SIGTERM,signal.SIGINT):
         aio.get_running_loop().add_signal_handler(sig, done.set)
     try:
         await web.TCPSite(runner,'0.0.0.0',8787).start()
-        await aio.wait([aio.create_task(browser.wait()),aio.create_task(done.wait())],return_when=aio.FIRST_COMPLETED)
+        print('Dot Web UI listening on port 8787. Waiting for Chromium.')
+        tasks = [aio.create_task(browser.wait()), aio.create_task(done.wait())]
+        if not (await aio.wait(tasks, timeout=5, return_when=aio.FIRST_COMPLETED))[0]:
+            print('Chromium running. Open the private Web UI to check sign-in.')
+            await aio.wait(tasks, return_when=aio.FIRST_COMPLETED)
+        if not done.is_set():
+            raise SystemExit(f'Chromium exited unexpectedly (status {browser.returncode}). Stopping Dot sidecar.')
     finally:
         await stop(browser)
+        try:
+            await aio.wait_for(diagnostics, 2)
+        except aio.TimeoutError:
+            pass
         await runner.cleanup()
 
 if __name__ == '__main__':

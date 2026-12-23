@@ -4,6 +4,8 @@ import sys
 from urllib.parse import urlsplit
 import pyatspi as at
 
+CALL_ROLES = (at.ROLE_PUSH_BUTTON, at.ROLE_TOGGLE_BUTTON)
+
 def scan(action):
     buttons = {}
     target = os.getenv('DOT_NAME', 'Bubbles').strip().casefold()
@@ -26,19 +28,23 @@ def scan(action):
                 continue
             documents += 1
             inside = True
-        if inside and role in (at.ROLE_HEADING, at.ROLE_PUSH_BUTTON, at.ROLE_LINK, at.ROLE_STATIC):
+        if inside and role in (at.ROLE_HEADING, *CALL_ROLES, at.ROLE_LINK, at.ROLE_STATIC):
             label = node.name.strip().casefold()
             if target and label == target and node.getState().contains(at.STATE_SHOWING):
                 matched = True
-            if role == at.ROLE_PUSH_BUTTON and label in ('start call', 'end call', 'hang up', 'leave call', 'disconnect call'):
+            if role in CALL_ROLES and label in ('start call', 'end call', 'hang up', 'leave call', 'disconnect call'):
                 state = node.getState()
                 if state.contains(at.STATE_SHOWING) and state.contains(at.STATE_ENABLED):
                     buttons.setdefault('start' if label == 'start call' else 'end', []).append(node)
         stack.extend((node[i],inside) for i in range(node.childCount))
     if documents > 1 or len(buttons) > 1:
         return 'ambiguous'
-    if not buttons or not matched:
-        return 'unavailable'
+    if not documents:
+        return 'missing-page'
+    if not matched:
+        return 'missing-name'
+    if not buttons:
+        return 'missing-button'
     key, hits = next(iter(buttons.items()))
     if len(hits) != 1:
         return 'ambiguous'

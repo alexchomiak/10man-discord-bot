@@ -1,11 +1,15 @@
 <h1>Bubbles</h1>
-<button onclick="this.innerText=this.innerText==='Start call'?'End call':'Start call'">Start call</button>
+<button aria-pressed="false" onclick="this.innerText=this.innerText==='Start call'?'End call':'Start call'">Start call</button>
 <script>
 let timeout;
 const button = document.querySelector('button');
 button.addEventListener('click', () => {
+  button.setAttribute('aria-pressed', String(button.innerText === 'End call'));
   clearTimeout(timeout);
-  if (button.innerText === 'End call') timeout = setTimeout(() => button.innerText = 'Start call', 8000);
+  if (button.innerText === 'End call') timeout = setTimeout(() => {
+    button.innerText = 'Start call';
+    button.setAttribute('aria-pressed', 'false');
+  }, 8000);
 });
 </script>
 <script>
