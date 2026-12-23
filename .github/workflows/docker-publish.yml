@@ -68,6 +68,29 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+      - name: Extract Dot sidecar metadata
+        id: dot_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=dot-latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=ref,event=branch,prefix=dot-branch-,enable=${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
+            type=ref,event=pr,prefix=dot-pr-
+            type=sha,prefix=dot-sha-
+
+      - name: Build and push Dot sidecar
+        id: dot_build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./tools/dot-sidecar
+          push: true
+          cache-from: type=gha,scope=dot-sidecar
+          cache-to: type=gha,scope=dot-sidecar,mode=max
+          tags: ${{ steps.dot_meta.outputs.tags }}
+          labels: ${{ steps.dot_meta.outputs.labels }}
+
       - name: Write image summary
         run: |
           {
@@ -78,6 +101,14 @@ jobs:
             echo '```'
             echo
             printf 'Digest: `%s`\n' '${{ steps.build.outputs.digest }}'
+            echo
+            echo "## Dot sidecar published"
+            echo
+            echo '```'
+            echo "${{ steps.dot_meta.outputs.tags }}"
+            echo '```'
+            echo
+            printf 'Digest: `%s`\n' '${{ steps.dot_build.outputs.digest }}'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment PR image tag
@@ -87,6 +118,7 @@ jobs:
           script: |
             const marker = '<!-- docker-pr-image -->';
             const tags = `${{ steps.meta.outputs.tags }}`.split('\n').filter(Boolean);
+            const dotTags = `${{ steps.dot_meta.outputs.tags }}`.split('\n').filter(Boolean);
             const body = [
               marker,
               '## Docker image for this PR',
@@ -95,7 +127,13 @@ jobs:
               '',
               ...tags.map((tag) => `- \`${tag}\``),
               '',
-              `Digest: \`${{ steps.build.outputs.digest }}\``
+              `Digest: \`${{ steps.build.outputs.digest }}\``,
+              '',
+              '### Dot sidecar',
+              '',
+              ...dotTags.map((tag) => `- \`${tag}\``),
+              '',
+              `Digest: \`${{ steps.dot_build.outputs.digest }}\``
             ].join('\n');
 
             const { owner, repo } = context.repo;

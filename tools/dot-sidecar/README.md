@@ -1,0 +1,93 @@
+# Dot browser sidecar (experimental)
+
+One long-lived Debian Chromium app window, a private noVNC desktop, and a
+two-way virtual audio relay. The Discord client runs separately using this
+repo's Node dependencies. Neither service starts with the main app.
+This uses the normal Dots site. Login, human verification, microphone permission
+and session expiry are handled interactively. There is no guarantee that
+Google or ChatGPT will accept a container browser or preserve its login.
+
+## Docker Hub
+
+The Docker Publish workflow builds this directory separately in the bot's
+Docker Hub repository. Pushes to main publish `dot-latest`, other branches
+publish `dot-branch-<branch>` (for example `dot-branch-feature-iptv-share-streaming`),
+and pull requests publish `dot-pr-<number>`. Every run publishes
+`dot-sha-<short-sha>`. See the Actions summary for exact tags and digests.
+
+To use the published browser image, replace `build: .` in compose.yaml with
+`image: YOUR_DOCKERHUB_REPOSITORY:dot-latest` using your repository and
+desired tag. Keep seccomp.json alongside compose.yaml. Run
+`docker compose up -d --pull always` instead of building locally.
+The Node Discord adapter runs separately.
+
+## Start on your Docker host
+
+From this directory, create a private .env once (do not overwrite existing keys).
+
+```sh
+umask 077
+test -e .env || printf 'DOT_ADMIN_KEY=%s\nDOT_API_KEY=%s\nDOT_NAME=Bubbles\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+docker compose up -d --build
+```
+
+The browser runs as uid 1000 with its sandbox on. The included
+[Playwright Docker profile](https://github.com/microsoft/playwright/blob/main/utils/docker/seccomp_profile.json)
+allows namespace operations needed for Chromium. On Unraid use the absolute
+host path to seccomp.json if required, and persist /profile on a private volume
+writable by uid 1000. Never share that directory with stream workers.
+Keep one instance per profile. Stop gracefully. Removing the volume loses login.
+
+Open http://127.0.0.1:8787 on the host. For a remote host forward it first
+with `ssh -N -L 8787:127.0.0.1:8787 user@server`. Use username **admin** and
+DOT_ADMIN_KEY. The desktop grants full browser control. Keep the port private,
+never expose plain HTTP over the network and treat the profile like a password.
+Use a dedicated browser window for the desktop and close it after setup.
+The viewer disconnects after 15 minutes without stopping Chromium.
+
+Sign in and open Bubbles. Grant microphone access to ChatGPT only. Try a
+manual call to finish any first-use prompts, then end it manually. The remote
+desktop carries video and keyboard/mouse only. Use the relay for sound.
+Keep the English UI and only the intended Dot open. The controller checks
+for the configured name and unique accessible call buttons on a Dots page.
+This is a UI heuristic, not a guaranteed identity check. An active button
+does not establish that a voice call connected. If the page changes, inspect
+the desktop. Calls you start manually must be ended manually.
+
+## API
+
+Use `Authorization: Bearer <DOT_API_KEY>` over loopback, an isolated Docker
+network or TLS. Never expose the API key to a web page. The admin password
+also authorizes the dashboard controls. Neither credential goes in a URL.
+
+- GET /api/status returns state, owned and relay.
+- POST /api/start and POST /api/end take no body. Wait for the response.
+  A 409 means check login, selected Dot, or an existing manual call. A 504
+  means inspect the UI before retrying. End disconnects the relay.
+- WebSocket /api/audio accepts one bearer-authenticated client during a
+  service-started call. Send and receive binary 20 ms frames of 48 kHz
+  mono signed 16-bit little-endian PCM (1920 bytes). Input feeds dot_mic,
+  return audio comes only from dot_out. Manual UI changes can take a few
+  seconds to register. If a client crashes, check the UI and end the call.
+  The service does not save recordings.
+
+## Optional Discord adapter
+
+Run `node tools/dot-sidecar/discord.cjs` from the repo root with dependencies
+installed and Node 22.23+ or 24. Supply environment variables DOT_URL
+(default http://127.0.0.1:8787), DOT_API_KEY, DOT_OWNER_ID, DOT_GUILD_ID
+and DOT_BOT_TOKEN. Use a separate **Discord bot** with Connect, Speak, View
+Channel and application commands in the server. Keep its token out of the
+browser container. Only the configured owner can use /bubbles-join and
+/bubbles-leave. The adapter subscribes only to that user's audio. Others
+can hear replies, and sounds picked up by the owner's mic can reach Dot.
+Use a private voice channel for private conversations. A Discord disconnect
+or owner changing channels requests hang-up. Existing MCP leave requires
+separate configuration and has not been live-tested with this adapter.
+
+## Local checks
+
+Run `node --test tools/dot-sidecar/discord.test.cjs` from the project root.
+For the container fixture use `sh check.sh` here. The fixture uses a local
+HTML page instead of ChatGPT, generates synthetic tones, and never mounts
+your login volume. Live ChatGPT and Discord behavior require a separate test.

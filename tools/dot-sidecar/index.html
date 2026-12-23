@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dot · Browser</title>
+<style>
+body{background:#10151d;color:#f8fafc;margin:0;font:16px system-ui}header{display:flex;align-items:center;gap:12px;padding:12px;flex-wrap:wrap}button{background:#273547;border:0;color:inherit;border-radius:9px;padding:12px;cursor:pointer}#start{background:#dafe75;color:#112112}output{color:#abc0ce}main{height:calc(100dvh - 90px)}
+</style>
+<header><strong>Dot</strong><button id="start">Start call</button><button id="end">End call</button><button id="view">Reconnect display</button><output>Opening display…</output></header><main></main>
+<script type="module">
+import RFB from '/vnc/core/rfb.js';
+const log = document.querySelector('output');
+async function post(path) {
+ const r = await fetch(path, {method:'POST',headers:{'X-Dot':'1'}});
+ if (!r.ok) throw Error(await r.text());
+ return r;
+}
+let rfb;
+async function display(){
+ rfb?.disconnect();
+ const ticket = await (await post('/ticket')).text();
+ rfb = new RFB(document.querySelector('main'),(location.protocol==='https:'?'wss://':'ws://')+location.host+'/desktop?ticket='+ticket);
+ rfb.scaleViewport=true;
+ rfb.addEventListener('connect',()=>log.textContent='Display connected · 15 min');
+ rfb.addEventListener('disconnect',()=>log.textContent='Display closed');
+}
+const fail=e=>log.textContent=e.message;
+for(const id of ['start','end']) document.getElementById(id).onclick=async()=>{
+ log.textContent='Checking controls…';
+ try { log.textContent=(await (await post('/api/'+id)).json()).state; } catch(e){fail(e)}
+};
+document.querySelector('#view').onclick=()=>display().catch(fail);
+display().catch(fail);
+</script>
