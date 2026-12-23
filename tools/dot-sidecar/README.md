@@ -1,8 +1,8 @@
 # Dot browser sidecar (experimental)
 
 One long-lived Debian Chromium app window, a private noVNC desktop, and a
-two-way virtual audio relay. The Discord client runs separately using this
-repo's Node dependencies. Neither service starts with the main app.
+two-way virtual audio relay. The main app can run the Discord client as an independent
+supervised process. Deploy the browser container separately.
 This uses the normal Dots site. Login, human verification, microphone permission
 and session expiry are handled interactively. There is no guarantee that
 Google or ChatGPT will accept a container browser or preserve its login.
@@ -28,13 +28,42 @@ The Node Discord adapter runs separately.
 
 ## Start on your Docker host
 
-From this directory, create a private .env once (do not overwrite existing keys).
+From this directory run `docker compose up -d --build`. For Unraid, extract
+the sandbox profile from the updated image on the **host** before creating
+the container. Older builds including `sha-1e8cd6b` lack this file and
+require both keys as environment variables.
 
 ```sh
-umask 077
-test -e .env || printf 'DOT_ADMIN_KEY=%s\nDOT_API_KEY=%s\nDOT_NAME=Bubbles\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
-docker compose up -d --build
+image=alexchomiak/drafty-sidecar:YOUR_UPDATED_TAG
+dir=/mnt/user/appdata/dot-sidecar
+mkdir -p "$dir/profile"
+chown 1000:1000 "$dir/profile"
+chmod 700 "$dir/profile"
+docker run --rm --entrypoint cat "$image" /opt/dot/seccomp.json > "$dir/seccomp.json.tmp" &&
+  mv "$dir/seccomp.json.tmp" "$dir/seccomp.json"
 ```
+
+Map that profile folder to `/profile` read/write. Use Extra Parameters
+`--shm-size=512m --security-opt seccomp=/mnt/user/appdata/dot-sidecar/seccomp.json`.
+For a private desktop bind `127.0.0.1:28787:8787` and forward with
+`ssh -N -L 8787:127.0.0.1:28787 user@server`. The main app can still
+reach the sidecar on port 8787 over a shared private Docker network.
+
+On first boot the sidecar generates separate random credentials under
+`/profile/.dot-private`. They persist with the profile. Retrieve them in a
+private terminal. Use your container name or replace `docker exec Drafty-Sidecar`
+with `docker compose exec dot` for Compose.
+
+```sh
+docker exec Drafty-Sidecar python3 keys.py admin
+docker exec Drafty-Sidecar python3 keys.py api
+```
+
+Use the first as the Web UI password and copy only the second into the main
+container's `DOT_API_KEY`. Optional `DOT_ADMIN_KEY` and `DOT_API_KEY` overrides
+must be distinct random values of at least 32 printable ASCII characters.
+Removing an override reactivates the corresponding stored key. Protect
+this volume and backups as carefully as the signed-in browser session.
 
 The browser runs as uid 1000 with its sandbox on. The included
 [Playwright Docker profile](https://github.com/microsoft/playwright/blob/main/utils/docker/seccomp_profile.json)
@@ -73,15 +102,32 @@ also authorizes the dashboard controls. Neither credential goes in a URL.
   service-started call. Send and receive binary 20 ms frames of 48 kHz
   mono signed 16-bit little-endian PCM (1920 bytes). Input feeds dot_mic,
   return audio comes only from dot_out. Manual UI changes can take a few
-  seconds to register. If a client crashes, check the UI and end the call.
+  seconds to register. The adapter sends the same random X-Dot-Relay ID on
+  start, audio and end. The sidecar attempts to end that call on relay loss
+  or if no socket connects in 35 seconds. Check the desktop if controls
+  become unavailable. Untagged dashboard calls require manual cleanup.
   The service does not save recordings.
 
 ## Optional Discord adapter
 
-Run `node tools/dot-sidecar/discord.cjs` from the repo root with dependencies
-installed and Node 22.23+ or 24. Supply environment variables DOT_URL
-(default http://127.0.0.1:8787), DOT_API_KEY, DOT_OWNER_ID, DOT_GUILD_ID
-and DOT_BOT_TOKEN. Use a separate **Discord bot** with Connect, Speak, View
+On Unraid place both containers on the same user-defined private Docker
+network. Use the browser container name and internal port in the main app.
+Keep the Web UI port private. Example main container settings follow.
+
+```dotenv
+DOT_ENABLED=true
+DOT_URL=http://Drafty-Sidecar:8787
+DOT_API_KEY=<sidecar API key>
+DOT_OWNER_ID=<your Discord user ID>
+DOT_GUILD_ID=<server ID>
+DOT_BOT_TOKEN=<dedicated application bot token>
+DOT_DISCORD_USER_ID=<optional bot user ID for OAuth MCP leave>
+```
+
+Use MODE=bot or MODE=all. The adapter is disabled by default. For standalone
+development run `node tools/dot-sidecar/discord.cjs` with the same settings
+from the repo root with dependencies installed and Node 22.23+ or 24.
+Do not run two adapters with the same token. Use a separate **Discord bot** with Connect, Speak, View
 Channel and application commands in the server. Keep its token out of the
 browser container. Only the configured owner can use /bubbles-join and
 /bubbles-leave. The adapter subscribes only to that user's audio. Others

@@ -1,2 +1,21 @@
 <h1>Bubbles</h1>
 <button onclick="this.innerText=this.innerText==='Start call'?'End call':'Start call'">Start call</button>
+<script>
+let timeout;
+const button = document.querySelector('button');
+button.addEventListener('click', () => {
+  clearTimeout(timeout);
+  if (button.innerText === 'End call') timeout = setTimeout(() => button.innerText = 'Start call', 8000);
+});
+</script>
+<script>
+// Loop the virtual microphone through Chromium for the adapter roundtrip test.
+button.addEventListener('click', async () => {
+  if (button.innerText !== 'End call' || window.loopback) return;
+  const context = window.loopback = new AudioContext();
+  const mic = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  });
+  context.createMediaStreamSource(mic).connect(context.destination);
+});
+</script>

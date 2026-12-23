@@ -9,8 +9,8 @@ services:
       - "127.0.0.1:8787:8787"
     environment:
       DOT_NAME: ${DOT_NAME:-Bubbles}
-      DOT_ADMIN_KEY: ${DOT_ADMIN_KEY:?Set a private browser password}
-      DOT_API_KEY: ${DOT_API_KEY:?Set a separate API key}
+      DOT_ADMIN_KEY: ${DOT_ADMIN_KEY:-}
+      DOT_API_KEY: ${DOT_API_KEY:-}
     volumes:
       - dot-profile:/profile
 volumes:

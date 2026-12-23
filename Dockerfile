@@ -101,6 +101,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-entrypoin
 # Keep frequently edited app code last so a code-only rebuild reuses all
 # package installation, dashboard, OS, VPN and permission layers.
 COPY --chown=node:node src ./src
+COPY --chown=node:node tools/dot-sidecar/discord.cjs ./tools/dot-sidecar/discord.cjs
 
 # Set commit-specific metadata after filesystem layers so releases can share them.
 ARG BUILD_VERSION=dev

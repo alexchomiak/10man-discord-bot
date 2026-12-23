@@ -16,6 +16,6 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 ENV HOME=/home/dot DISPLAY=:90 XDG_RUNTIME_DIR=/tmp/dot-runtime
 USER dot
 WORKDIR /opt/dot
-COPY *.py *.sh *.html ./
+COPY *.py *.sh *.html seccomp.json ./
 EXPOSE 8787
 ENTRYPOINT ["/usr/bin/tini","-g","--","dbus-run-session","--","sh","boot.sh"]

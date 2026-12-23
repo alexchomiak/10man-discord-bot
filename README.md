@@ -458,6 +458,22 @@ MCP playback commands require both the main bot and streaming workers to run the
 
 `play` takes `workerId`, `guildId`, and `channelId` plus the media source and can join an idle worker and start playback in one call. When content is already playing in the selected destination, the source goes to the waiting queue. `pause`, `resume`, `skip`, and `stop` take the same worker and destination fields. `stop` stops playback and leaves voice. These operations require workers advertising `scoped-stream-control`.
 
+### Dot voice bridge
+
+Run the [browser sidecar](tools/dot-sidecar/README.md) on the same private Docker network.
+In the main container set `DOT_ENABLED=true`, `DOT_URL=http://drafty-sidecar:8787` (use your
+sidecar container name), matching `DOT_API_KEY`, `DOT_OWNER_ID` (your Discord ID),
+`DOT_GUILD_ID` (the server ID) and `DOT_BOT_TOKEN` (a dedicated Discord application bot).
+Give it View Channel, Connect, Speak and application commands. Restart the main
+container in `MODE=bot` or `MODE=all`. Its supervisor starts the adapter independently
+of the stream workers. Never put the sidecar admin password in the main app.
+
+Join voice and use `/bubbles-join`. Only your Discord audio goes to Dot, and everyone
+in the channel hears replies. Use `/bubbles-leave` to hang up. Either party hanging
+up, your moving channels, or a dropped relay ends the session.
+
+Set `DOT_DISCORD_USER_ID` to the dedicated Dot account’s Discord ID outside the worker pool to enable `{"command":"leave"}` on OAuth MCP only. It accepts no arguments and disconnects only that account in `MCP_DISCORD_GUILD_ID`. The operator and primary bot need Move Members in Dot’s channel. The adapter detects the disconnect and ends its call while keeping the browser signed in.
+
 ShareTV link creation is available through `discord-control` command `sharetv-create-link`. Pass `programmeId` as a positive integer string, or pass `channelId`, `startsAt`, and `endsAt` as positive integer strings with times in Unix seconds. An optional `title` labels the share. Example arguments are `{"programmeId":"42","title":"MNF"}`. The response includes `slug` and the playable `source` URL for use with `play`, `queue`, or `schedule-stream`. The call creates a link immediately and does not schedule playback. ShareTV must include commit `2efcd3c` or later, with **Allow link creation** enabled for the configured `SHARETV_API_KEY`. Existing preview-only keys require that permission upgrade. Programme search uses the read-only catalog endpoint described above.
 
 `play` and `queue` accept either `source` or an ordered `sources` array (1–10 links), using the same URL and playlist resolution as the web app. A batch returns per-index acceptance results; failures do not undo earlier accepted items, and a deadline can leave later items unprocessed. `queue-list` returns waiting item IDs/titles with `total`, `offset`, and up to 100 items (`offset`/`limit` are decimal strings). `queue-reorder` takes the complete ordered `ids` list; `queue-remove` removes up to 100 selected `ids`. All queue commands require the exact active worker/server/channel, and require rebuilt workers.

@@ -48,6 +48,18 @@ async def main():
             print('Two-way isolated PCM verified')
             assert await call('end') == 'idle'
         assert await call('end') == 'idle'
-        print('Authentication, start and end passed')
+        headers['X-Dot-Relay'] = 'crash-test'
+        assert await call('start') == 'active'
+        async with s.ws_connect('/api/audio', headers=headers) as ws:
+            await ws.receive_bytes()
+            await ws.close()  # loss of the relay without an API end request
+        for _ in range(20):
+            await aio.sleep(.2)
+            async with s.get('/api/status', headers=headers) as response:
+                if await response.json() == dict(state='idle', owned=False, relay=False):
+                    break
+        else:
+            raise AssertionError('orphaned browser call')
+        print('Authentication, start, end and lost relay cleanup passed')
 
 aio.run(main())

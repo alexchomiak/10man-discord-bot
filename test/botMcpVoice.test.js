@@ -66,3 +66,26 @@ test('MCP party creation leaves the operator in voice unless explicitly requeste
     [actor, false, null, 'Third', { moveCreator: true }]
   ]);
 });
+
+test('leave is opt-in and disconnects only the configured Dot account', async () => {
+  const { createControlTool } = require('../src/botMcpControl');
+  const dotId = '123456789012345678';
+  let moves = 0, allowed = false;
+  const voice = { channelId: 'voice', channel: { permissionsFor: () => ({ has: () => allowed }) },
+    disconnect: async () => { moves++; voice.channelId = null; } };
+  const members = new Map([['owner', { id: 'owner' }], [dotId, { id: dotId, voice }]]);
+  const guild = { available: true, members: { me: { id: 'main' }, fetch: async id => members.get(id) } };
+  const control = id => createControlTool(createVoiceTools({ userId: 'owner', dotId: id, guildIds: ['home'],
+    getClient: () => ({ isReady: () => true, guilds: { cache: new Map([['home', guild]]) } }) }));
+  const command = { command: 'leave' };
+  await assert.rejects(control().handler(command), /Unknown/);
+  const tool = control(dotId);
+  for (const args of [{ workerId: 'one' }, { userId: 'other' }, { guildId: 'other' }]) {
+    await assert.rejects(tool.handler({ ...command, arguments: args }), /Invalid arguments/);
+  }
+  await assert.rejects(tool.handler(command), /Move Members/);
+  allowed = true;
+  assert.deepEqual(await tool.handler(command), { ok: true });
+  assert.deepEqual(await tool.handler(command), { ok: true, noOp: true });
+  assert.equal(moves, 1);
+});

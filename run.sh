@@ -8,7 +8,8 @@ case "$MODE" in
 Usage: MODE=all|bot|streambot run.sh
 
 MODE=all (default)     run the CS2 real-bot AND configured TV streaming workers.
-MODE=bot               run only the CS2 real-bot.
+MODE=bot               run the CS2 real-bot.
+DOT_ENABLED=true       also run the dedicated Dot adapter in all or bot mode.
 MODE=streambot         run TV streaming worker(s).
 USAGE
     exit 0

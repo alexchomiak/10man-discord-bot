@@ -6,7 +6,7 @@ const snowflake = { type: 'string', pattern: '^\\d{17,20}$' };
 const nameOption = { type: 'string', minLength: 1, maxLength: 100 };
 const write = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
-function createVoiceTools({ getClient, partyManager, userId, guildIds = [] }) {
+function createVoiceTools({ getClient, partyManager, userId, dotId, guildIds = [] }) {
   const allowed = new Set(guildIds);
   async function context(guildId) {
     if (!allowed.has(guildId)) throw new Error('Server is not enabled for MCP control.');
@@ -30,7 +30,23 @@ function createVoiceTools({ getClient, partyManager, userId, guildIds = [] }) {
   const requireParties = () => {
     if (!partyManager.db || partyManager.closed) throw new PartyError('Party management is unavailable.');
   };
-  return [{
+  const dotCommands = dotId ? [{
+    name: 'leave',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: write,
+    async handler() {
+      const { guild, actor, bot } = await context(guildIds[0]);
+      if (!/^\d{17,20}$/.test(dotId) || dotId === userId || dotId === bot.id) {
+        throw new PartyError('Configure a separate Discord account for Dot.');
+      }
+      const dot = await guild.members.fetch(dotId);
+      if (!dot.voice.channelId) return { ok: true, noOp: true };
+      canMove(dot.voice.channel, actor, bot);
+      await dot.voice.disconnect('MCP Dot leave');
+      return { ok: true };
+    }
+  }] : [];
+  return [...dotCommands, {
     name: 'voice-list', description: 'List voice channels and current members in an enabled server, including the configured user’s current channel.',
     inputSchema: schema({}), annotations: { readOnlyHint: true },
     async handler({ guildId = guildIds[0] }) {

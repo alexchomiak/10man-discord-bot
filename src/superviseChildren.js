@@ -25,7 +25,7 @@ function superviseChildren(specs, { label = 'supervisor', baseDelayMs = 1000, ma
     const child = spawn(process.execPath, [spec.script], {
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
       detached: process.platform !== 'win32',
-      env: { ...process.env, ...spec.env }
+      env: spec.inheritEnv === false ? spec.env : { ...process.env, ...spec.env }
     });
     state.child = child;
     let lastPong = Date.now();

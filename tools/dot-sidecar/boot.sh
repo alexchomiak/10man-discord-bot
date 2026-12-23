@@ -14,4 +14,4 @@ pactl set-default-source dot_mic
 pactl set-default-sink dot_out
 export ACCESSIBILITY_ENABLED=1 GTK_MODULES=gail:atk-bridge
 python3 -c "import pyatspi; pyatspi.Registry.getDesktop(0).childCount"
-exec python3 server.py
+exec python3 keys.py serve
