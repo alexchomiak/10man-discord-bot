@@ -1,14 +1,14 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { MessageFlags, PermissionsBitField, PermissionFlagsBits: P, ChannelType, ContainerComponent } = require('discord.js');
+const { MessageFlags, PermissionsBitField, PermissionFlagsBits: P, ChannelType, TextDisplayComponent, ContainerComponent } = require('discord.js');
 const { StreamControlCards, card, audience, queuePage } = require('../src/streamControlCards');
 
 function fixture() {
   const rules = new Map();
   rules.set('guild', { id: 'guild', type: 0, deny: new PermissionsBitField(P.ViewChannel), allow: new PermissionsBitField() });
   rules.set('role', { id: 'role', type: 0, allow: new PermissionsBitField(P.ViewChannel) });
-  const channel = { type: ChannelType.GuildText, guildId: 'guild', permissionOverwrites: { cache: rules },
+  const channel = { id: 'deck', type: ChannelType.GuildText, guildId: 'guild', permissionOverwrites: { cache: rules },
     permissionsFor: () => new PermissionsBitField(P.Administrator) };
   const status = { guildId: 'guild', channelId: '11', alive: true, inChannel: true,
     current: { title: 'Movie', sourceKind: 'jellyfin', thumbnail: 'https://private/secret', durationSec: 3600, presenceDetails: 'Overview' },
@@ -27,11 +27,13 @@ function fixture() {
   const deck = new StreamControlCards({ broker, channelId: 'deck', roleId: 'role', baseUrl: 'https://player.example/view/', randomCodes: true });
   const response = data => replies.push(JSON.parse(JSON.stringify(data)));
   const client = { user: { id: 'bot' }, channels: { fetch: async () => channel }, isReady: () => true };
+  const thread = { type: ChannelType.PublicThread, parent: channel, parentId: channel.id, id: 'thread', ownerId: 'bot' };
+  deck.cards.set('one', { thread });
   const click = (action, extra = {}) => deck.handle({ customId: 'deck|one|11|' + action,
-    channel, client, channelId: 'deck', guildId: 'guild', user: { id: 'user' }, member: { roles: { cache: new Set(['role']) } },
+    channel: thread, client, channelId: thread.id, guildId: 'guild', user: { id: 'user' }, member: { roles: { cache: new Set(['role']) } },
     message: { flags: { has: () => true } }, reply: response, update: response, showModal: response, editReply: response,
     deferReply() { this.deferred = true; }, deferUpdate() { this.deferred = true; }, ...extra });
-  return { broker, client, deck, click, worker, status, calls, replies, channel, rules };
+  return { thread, broker, client, deck, click, worker, status, calls, replies, channel, rules };
 }
 
 test('V2 worker panel uses scoped art, five upcoming items and no raw sources or filler', () => {
@@ -50,10 +52,30 @@ test('V2 worker panel uses scoped art, five upcoming items and no raw sources or
 });
 
 test('editing in place survives restarts and keeps stable public URL until code rotation', async () => {
-  const { channel, client, broker, deck, status } = fixture();
-  const history = new Map(), sent = [], edits = [];
-  channel.messages = { fetch: async () => history };
+  const { channel, client, broker, deck, status, thread } = fixture();
+  deck.cards.clear();
+  const anchors = new Map();
+  channel.messages = { fetch: async () => anchors };
+  client.channels.fetch = async id => id === 'deck' ? channel : thread;
+  let created = 0;
   channel.send = async data => {
+    const anchor = { id: thread.id, author: client.user,
+      async startThread(options) {
+        assert.equal(options.name, 'Worker one');
+        created++;
+        this.hasThread = true;
+        return thread;
+      },
+      async edit(payload) {
+        this.components = [new TextDisplayComponent(payload.components[0].toJSON())];
+        return this;
+      } };
+    anchors.set(anchor.id, anchor);
+    return anchor.edit(data);
+  };
+  const history = new Map(), sent = [], edits = [];
+  thread.messages = { fetch: async () => history };
+  thread.send = async data => {
     sent.push(data);
     const message = { author: client.user, components: [new ContainerComponent(data.components[0].toJSON())],
       edit: async data => { edits.push(data); return message; } };
@@ -64,14 +86,19 @@ test('editing in place survives restarts and keeps stable public URL until code 
   await deck.refresh();
   assert.equal(sent.length, 1);
   assert.match(JSON.stringify(sent), /https:\/\/player.example\/view\/abcdef/);
+  assert.match(anchors.get(thread.id).components[0].content, /<#thread>/);
+  thread.archived = true;
+  thread.setArchived = async value => { thread.archived = value; };
   status.positionSec = 5;
   await deck.refresh();
+  assert.equal(thread.archived, false);
   assert.equal(edits.length, 0);
   deck.close();
   deck.client = client;
   broker.publicAccessCode = () => 'ghijkl';
   await deck.refresh();
   assert.equal(sent.length, 1);
+  assert.equal(created, 1);
   assert.equal(edits.length, 1);
   assert.match(JSON.stringify(edits), /ghijkl/);
   status.paused = true;
@@ -157,4 +184,46 @@ test('queue edits use stable IDs, page across boundaries and reject stale select
   await click('', { customId: stale });
   assert.match(replies.at(-1).content, /queue changed/);
   assert.equal(calls.length, before);
+});
+
+test('legacy card becomes a thread link only after the new player is posted', async () => {
+  const { deck, client, worker, channel, thread } = fixture();
+  deck.cards.clear();
+  deck.client = client;
+  const events = [];
+  const anchor = { author: client.user, id: thread.id,
+    components: [new ContainerComponent(card('one', worker, 'guild').components[0].toJSON())],
+    startThread: async () => thread,
+    edit: async link => { events.push(link.components[0].data.content); return anchor; } };
+  channel.messages = { fetch: async () => new Map([[anchor.id, anchor]]) };
+  thread.messages = { fetch: async () => new Map() };
+  thread.send = async () => { events.push('player'); return {}; };
+  await deck.refresh();
+  assert.deepEqual(events, ['player', '**Worker `one`**  ·  <#thread>']);
+});
+
+test('rejects another worker thread and parent channel controls', async () => {
+  const { click, calls, channel } = fixture();
+  await click('pause', { customId: 'deck|two|11|pause' });
+  await click('pause', { channel, channelId: 'deck' });
+  assert.equal(calls.length, 0);
+});
+
+test('private receipts expire before confirmations and queue editors', async t => {
+  const timers = new Map();
+  t.mock.method(global, 'setTimeout', (callback, ms) => {
+    timers.set(ms, callback);
+    return { unref() {} };
+  });
+  const { click } = fixture();
+  const deleted = [];
+  for (const action of ['pause', 'leave', 'queue:0']) {
+    await click(action, { message: { flags: { has: () => false } }, deleteReply: async () => deleted.push(action) });
+  }
+  timers.get(8000)();
+  assert.deepEqual(deleted, ['pause']);
+  timers.get(120000)();
+  assert.deepEqual(deleted, ['pause', 'leave']);
+  timers.get(300000)();
+  assert.deepEqual(deleted, ['pause', 'leave', 'queue:0']);
 });

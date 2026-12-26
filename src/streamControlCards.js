@@ -5,7 +5,7 @@ const { workerDashboardUrl } = require('./streambot/fillerArtwork');
 const {
   StringSelectMenuBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelSelectMenuBuilder, ChannelType,
   ContainerBuilder, MessageFlags, ModalBuilder, PermissionFlagsBits: P,
-  TextInputBuilder, TextInputStyle, escapeMarkdown
+  TextDisplayBuilder, TextInputBuilder, TextInputStyle, escapeMarkdown
 } = require('discord.js');
 const { presenceText } = require('./streambot/presenceMetadata');
 const { artworkScope } = require('./presenceArtwork');
@@ -139,7 +139,20 @@ function queuePage(status, prefix, offset, selected = -1, notice = '') {
     components, allowedMentions: { parse: [] } };
 }
 
+// Only schedule this for private responses, never for the shared player.
+function dismiss(interaction, seconds = 8) {
+  setTimeout(() => interaction.deleteReply().catch(() => {}), seconds * 1000).unref();
+}
+
+function launcher(id, threadId) {
+  const content = '**Worker `' + id + '`**' + (threadId ? '  ·  <#' + threadId + '>' : '');
+  return { flags: MessageFlags.IsComponentsV2, components: [new TextDisplayBuilder().setContent(content)],
+    attachments: [], allowedMentions: { parse: [] } };
+}
+
 function workerKey(message) {
+  const match = /^\*\*Worker `([A-Za-z0-9_-]{1,32})`\*\*/.exec(message.components[0]?.content);
+  if (match) return match[1];
   for (const component of message.components[0]?.components || []) {
     const key = component.components?.[0]?.customId;
     if (key?.startsWith(PREFIX + '|')) return key.split('|')[1];
@@ -169,20 +182,51 @@ class StreamControlCards {
     this.loaded = false;
   }
 
-  async restore(channel) {
-    // A dedicated channel is normally one page. Walk older pages as well so
-    // chat traffic and process restarts cannot cause duplicate worker cards.
+  async *history(channel) {
     let before;
     do {
       const messages = await channel.messages.fetch({ limit: 100, before });
       for (const message of messages.values()) {
-        if (message.author.id !== this.client.user.id) continue;
-        const key = workerKey(message);
-        if (key && !this.cards.has(key)) this.cards.set(key, { message });
+        if (message.author.id === this.client.user.id) yield message;
       }
       before = messages.size === 100 ? messages.last().id : null;
     } while (before && this.client);
+  }
+
+  async restore(channel) {
+    for await (const anchor of this.history(channel)) {
+      const key = workerKey(anchor);
+      if (key && !this.cards.has(key)) this.cards.set(key, { anchor });
+    }
     this.loaded = true;
+  }
+
+  async ensureThread(channel, id, entry) {
+    if (!entry.anchor) entry.anchor = await channel.send(launcher(id));
+    const { anchor } = entry;
+    // Threads started from messages share their ID, including after archival.
+    if (!entry.thread) {
+      const thread = anchor.hasThread
+        ? await this.client.channels.fetch(anchor.id)
+        : await anchor.startThread({ name: 'Worker ' + id, autoArchiveDuration: 1440 });
+      if (thread?.type !== ChannelType.PublicThread || thread.parentId !== channel.id ||
+          thread.ownerId !== this.client.user.id || thread.id !== anchor.id) {
+        throw new Error('Unexpected control thread');
+      }
+      entry.thread = thread;
+    }
+    const { thread } = entry;
+    if (thread.locked) throw new Error('Control thread is locked');
+    if (thread.archived) await thread.setArchived(false);
+    if (!entry.scanned) {
+      for await (const message of this.history(thread)) {
+        if (workerKey(message) === id) {
+          entry.message = message;
+          break;
+        }
+      }
+      entry.scanned = true;
+    }
   }
 
   async refresh() {
@@ -191,7 +235,7 @@ class StreamControlCards {
     try {
       const channel = await this.client.channels.fetch(this.channelId);
       if (!audience(channel, this.client.user.id, this.roleId) ||
-          !channel.permissionsFor(this.client.user).has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory])) {
+          !channel.permissionsFor(this.client.user).has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.CreatePublicThreads, P.SendMessagesInThreads])) {
         throw new Error('Check private channel, role and bot permissions.');
       }
       if (!this.loaded) await this.restore(channel);
@@ -206,20 +250,28 @@ class StreamControlCards {
         const payload = card(id, worker, channel.guildId, bytes ? 'attachment://cover.jpg' : null,
           workerDashboardUrl(this.baseUrl, publicId));
         const signature = JSON.stringify([payload.components, bytes && scope]);
-        if (signature === previous?.signature) continue;
-        const retained = bytes && scope === previous?.artworkScope && previous.message.attachments?.first();
-        payload.attachments = retained ? [{ id: retained.id }] : [];
-        if (bytes && !retained) payload.files = [{ attachment: bytes, name: 'cover.jpg' }];
+        const entry = previous || {};
+        this.cards.set(id, entry);
         try {
-          const message = previous ? await previous.message.edit(payload) : await channel.send(payload);
-          this.cards.set(id, { message, signature, artworkScope: bytes ? scope : null });
-        } catch (error) {
-          if (error.code === 10008) this.cards.delete(id);
-          else {
-            this.log('[stream-cards] Could not update worker', id, error.code || error.name);
-            if (!previous) this.loaded = false;
-            this.retryAt = Date.now() + 30000;
+          await this.ensureThread(channel, id, entry);
+          if (signature !== entry.signature) {
+            const retained = bytes && scope === entry.artworkScope && entry.message.attachments?.first();
+            payload.attachments = retained ? [{ id: retained.id }] : [];
+            if (bytes && !retained) payload.files = [{ attachment: bytes, name: 'cover.jpg' }];
+            entry.message = entry.message ? await entry.message.edit(payload) : await entry.thread.send(payload);
+            entry.signature = signature;
+            entry.artworkScope = bytes ? scope : null;
           }
+          // Replace legacy panels only once the worker's new controls are ready.
+          const link = launcher(id, entry.thread.id);
+          if (entry.anchor.components[0]?.content !== link.components[0].data.content) {
+            entry.anchor = await entry.anchor.edit(link);
+          }
+        } catch (error) {
+          this.log('[stream-cards] Could not update worker thread', id, error.code || error.name);
+          this.cards.delete(id);
+          this.loaded = false;
+          this.retryAt = Date.now() + 30000;
         }
       }
     } catch (error) {
@@ -232,13 +284,15 @@ class StreamControlCards {
     if (!i.customId?.startsWith(PREFIX + '|')) return false;
     const [, workerId, from, action] = i.customId.split('|');
     const prefix = [PREFIX, workerId, from, ''].join('|');
-    const role = audience(i.channel, i.client.user.id, this.roleId);
+    const role = audience(i.channel?.parent, i.client.user.id, this.roleId);
     const reply = async content => {
       if (i.deferred) await i.editReply({ content, components: [], allowedMentions: { parse: [] } });
       else await i.reply({ ...ephemeral, content });
+      dismiss(i);
       return true;
     };
-    if (!this.channelId || i.channelId !== this.channelId || !role || !i.member?.roles?.cache?.has(role) ||
+    if (!this.channelId || i.channel?.type !== ChannelType.PublicThread || i.channel.parentId !== this.channelId ||
+        this.cards.get(workerId)?.thread?.id !== i.channelId || !role || !i.member?.roles?.cache?.has(role) ||
         (this.allowedUserIds.length && !this.allowedUserIds.includes(i.user.id))) return reply('You do not have access to this player.');
     const worker = this.broker.getWorker(workerId);
     const status = worker?.status;
@@ -247,14 +301,21 @@ class StreamControlCards {
         (status?.channelId || '0') !== from || (!status && action !== 'channel')) {
       return reply('This player changed. Use its latest card.');
     }
+    if ((action === 'cancel' || action.startsWith('confirm:')) && !i.message?.flags.has(MessageFlags.Ephemeral)) {
+      return reply('Open the confirmation first.');
+    }
     if (action === 'cancel') {
       await i.update({ content: 'Canceled. Playback is unchanged.', components: [] });
+      dismiss(i, 2);
       return true;
     }
     if (/^queue:\d{1,4}$/.test(action)) {
       const page = queuePage(status, prefix, Number(action.split(':')[1]));
       if (i.message.flags.has(MessageFlags.Ephemeral)) await i.update(page);
-      else await i.reply({ ...ephemeral, ...page });
+      else {
+        await i.reply({ ...ephemeral, ...page });
+        dismiss(i, 300);
+      }
       return true;
     }
     const pick = /^pick:([a-f0-9]{16})$/.exec(action);
@@ -289,6 +350,7 @@ class StreamControlCards {
       await i.reply({ ...ephemeral, content, components: [row(
         button(prefix + 'confirm:' + action, label, action === 'leave' ? ButtonStyle.Danger : ButtonStyle.Primary),
         button(prefix + 'cancel', 'Cancel'))] });
+      dismiss(i, 120);
       return true;
     }
     const operations = { channel: status ? 'move' : 'join', play: 'play', pause: 'pause', resume: 'resume',
