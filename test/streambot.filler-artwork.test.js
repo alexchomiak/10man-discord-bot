@@ -387,3 +387,52 @@ test('music backdrop moves behind stationary artwork and QR while static mode sk
     }
   }
 });
+
+test('music scene renders finite, live and low-cost variants through the end of audio', async () => {
+  const { musicSceneFilter } = require('../src/streambot/musicVisualizer');
+  const options = { width: 640, height: 360, fps: 24, durationSec: 245, offsetSec: 81 };
+  let previous;
+  for (const effects of ['ultra', 'balanced', 'performance']) {
+    const art = await createMusicArtwork({ ...options, baseUrl: 'https://stream.example.com',
+      workerId: 'one', title: 'Demo', visualizer: true, previous, effects });
+    try {
+      const graph = '[0:v]null[canvas];' + musicSceneFilter(art, { ...options, isLive: effects === 'ultra' }) +
+        musicQueueFilter(options) + '[out]';
+      assert.equal(graph.match(/showfreqs=/g).length, 1);
+      assert.match(graph, /\[spectrum\]\[palette\]blend=all_mode=multiply:shortest=1,split\[left\]\[right\]/);
+      assert.equal(graph.includes('untile='), effects === 'balanced');
+      assert.equal(graph.includes('sparks.png'), effects !== 'performance');
+      if (effects !== 'performance') {
+        assert.equal((await sharp(art.sky.bursts).metadata()).width, 192 * 8);
+        assert.match(graph, /scale=640:360:flags=bilinear\[wide\].*\[wide\]\[sparks\]overlay/);
+      }
+      assert.equal(graph.includes('LIVE'), effects === 'ultra');
+      const output = execFileSync('ffmpeg', ['-v', 'error', '-filter_complex_threads', '2',
+        '-f', 'lavfi', '-i', 'color=s=640x360:r=24:d=1.25', '-f', 'lavfi', '-i', 'sine=f=80:d=0.85',
+        '-f', 'image2pipe', '-i', 'pipe:0', '-filter_complex', graph, '-map', '[out]',
+        '-fps_mode', 'passthrough', '-f', 'framemd5', 'pipe:1'], { input: art.queueFrame, timeout: 15000 });
+      assert.equal(output.toString().match(/^0,/gm).length, 30);
+      previous = { cover: art.cover };
+    } finally {
+      stopMusicQueueFrames(art);
+      await fs.rm(art.directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a bass return after a buildup launches one larger wave, with a cooldown', () => {
+  const { energyFilter } = require('../src/streambot/musicVisualizer');
+  const input = Buffer.alloc(32 * 60);
+  for (let i = 0; i < 60; i++) {
+    if (i >= 3) input.fill(45, i * 32 + 8, (i + 1) * 32);
+    if (i === 2 || i === 30 || i === 45) input.fill(100, i * 32, i * 32 + 5);
+  }
+  const frames = execFileSync('ffmpeg', ['-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'gray',
+    '-s', '32x1', '-r', '24', '-i', 'pipe:0', '-vf', energyFilter(24), '-f', 'rawvideo', 'pipe:1'], { input });
+  const at = (frame, column) => frames[32 * frame + column];
+  assert.equal(at(2, 3), 0);
+  assert.equal(at(2, 4), 255);
+  assert.equal(at(30, 4), 0);
+  assert.equal(at(45, 3), 0);
+  assert(at(45, 4) > 90);
+});

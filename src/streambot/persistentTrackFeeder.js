@@ -234,20 +234,20 @@ class PersistentTrackFeeder {
     }
   }
 
-  updateVideoQuality({ width, height, bitrateKbps }) {
-    const previous = { width: this.width, height: this.height, bitrateKbps: this.bitrateKbps };
+  updateVideoQuality({ width, height, bitrateKbps, frameRate = this.frameRate }) {
+    const previous = { width: this.width, height: this.height, bitrateKbps: this.bitrateKbps, frameRate: this.frameRate };
     const apply = quality => this.connection?.mediaConnection.setVideoAttributes(true, {
-      width: Math.round(quality.width), height: Math.round(quality.height), fps: Math.round(this.frameRate),
+      width: Math.round(quality.width), height: Math.round(quality.height), fps: Math.round(quality.frameRate),
       bitrateKbps: Math.round(quality.bitrateKbps * 1.4)
     });
-    try { apply({ width, height, bitrateKbps }); }
+    try { apply({ width, height, bitrateKbps, frameRate }); }
     catch (error) {
       try { apply(previous); } catch { /* old transport may already be unavailable */ }
       throw error;
     }
     // Reconnection callbacks read these dimensions too. The transport's
     // adaptive pacer continues measuring encoded frames without an override.
-    Object.assign(this, { width, height, bitrateKbps });
+    Object.assign(this, { width, height, bitrateKbps, frameRate });
   }
 
   _restoreVideoTransport() {

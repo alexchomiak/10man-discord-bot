@@ -333,15 +333,16 @@ test('finite split VOD avoids shortest synchronization and infinite audio paddin
 });
 
 test('Music Mode uses a static video page and progressive source audio', () => {
-  const mgr = new StreamManager({ token: 't' }, 'c1', { streamWidth: 1920, streamHeight: 1080,
-    streamFrameRate: 30, streamBitrate: 4000 });
+  const mgr = new StreamManager({ token: 't' }, 'c1', { streamWidth: 3840, streamHeight: 2160,
+    streamFrameRate: 30, streamBitrate: 20000 });
   const piece = { musicMode: true, isLive: false, isFiller: false,
     musicArtwork: { file: '/tmp/music-frame.png', queueFrame: Buffer.from('png'),
       queueStream: new PassThrough() } };
   const argv = argvOf(mgr._buildDashMerge({}, 'https://cdn.example/video.mp4',
     'https://cdn.example/audio.m4a', 30, null, piece).command);
   assert.equal(argv.filter(arg => arg === '-i').length, 3);
-  assert(argv.some(arg => arg.includes('color=c=0x17232d')));
+  assert(argv.includes('color=c=0x17232d:s=1920x1080:r=24'));
+  assert.equal(argv[argv.indexOf('-b:v') + 1], '4000k');
   assert(argv.includes('https://cdn.example/audio.m4a'));
   assert(argv.includes('1:a:0'));
   assert(argv.includes('-shortest'));

@@ -129,6 +129,8 @@ function loadConfig() {
     externalChannels: parseExternalChannels(process.env.STREAM_DASHBOARD_EXTERNAL_CHANNELS),
     playerPresenceApplicationId: (process.env.STREAMBOT_PRESENCE_APPLICATION_ID || process.env.DISCORD_CLIENT_ID || '').trim(),
     dashboardBaseUrl: (process.env.STREAM_DASHBOARD_BASE_URL || '').trim(),
+    visualizerQuality: ['performance', 'ultra'].includes(process.env.STREAMBOT_VISUALIZER_QUALITY)
+      ? process.env.STREAMBOT_VISUALIZER_QUALITY : 'balanced',
     musicVisualizer: parseBoolean(process.env.STREAMBOT_MUSIC_VISUALIZER, true),
     browserFallback: parseBoolean(process.env.STREAMBOT_BROWSER_FALLBACK, true),
     browserPath: (process.env.STREAMBOT_BROWSER_PATH || '').trim(),

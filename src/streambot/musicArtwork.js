@@ -209,7 +209,7 @@ function stopMusicQueueFrames(artwork) {
   artwork.thumbnailCache?.clear();
 }
 async function createMusicArtwork({ baseUrl, workerId, accessCode, randomCodes = false, title, thumbnail = null, avatarUrl = null,
-  queue = [], chapters = null, getPosition = null, width = 1920, height = 1080, visualizer = false, signal }) {
+  queue = [], chapters = null, getPosition = null, width = 1920, height = 1080, visualizer = false, effects, previous = null, signal }) {
   const url = workerDashboardUrl(baseUrl, randomCodes ? accessCode : workerId);
   if (!url) throw new Error('STREAM_DASHBOARD_BASE_URL must be an http(s) dashboard URL for Music Mode');
   signal?.throwIfAborted();
@@ -243,8 +243,12 @@ async function createMusicArtwork({ baseUrl, workerId, accessCode, randomCodes =
   try {
     const file = path.join(directory, 'frame.png');
     await fs.writeFile(file, image, { mode: 0o600 });
-    const sky = visualizer ? await createMusicSky(directory, palette) : null;
-    const artwork = { file, directory, url, visualizer, palette, sky, queueStream: new PassThrough({ highWaterMark: 512 * 1024 }),
+    const sky = visualizer ? await createMusicSky(directory, palette, effects) : null;
+    const cover = visualizer && effects !== 'performance' && title
+      ? await sharp(design).extract({ left: 96, top: 141, width: 800, height: 450 })
+        .resize(256, 144).removeAlpha().raw().toBuffer() : null;
+    const dissolve = cover && previous?.cover ? await coverTransition(directory, previous.cover, cover) : null;
+    const artwork = { file, directory, url, visualizer, cover, dissolve, effects, palette, sky, queueStream: new PassThrough({ highWaterMark: 512 * 1024 }),
       title, thumbnail, chapters, chaptered, chapterIndex: -1, getPosition,
       queueItems: [...queue], signal, thumbnailCache: new Map(), queueFrame: null, timer: null };
     artwork.queueFrame = await queueFrame(artwork, queue, signal);
@@ -269,3 +273,35 @@ async function updateMusicQueue(artwork, queue, signal) {
 }
 module.exports = { musicQueueFilter, createMusicArtwork, updateMusicQueue, startMusicQueueFrames,
   stopMusicQueueFrames };
+
+// A finite strip of small RGBA frames. Only the previous RGB thumbnail survives
+// between producers. The outgoing fragments pick up the incoming art's colors.
+async function coverTransition(directory, before, after) {
+  const width = 256, height = 144;
+  const pixels = Buffer.alloc(width * height * 16 * 4);
+  for (let y = 0; y < height; y += 4) {
+    for (let x = 0; x < width; x += 4) {
+      const seed = (Math.sin(x * 7.31 + y * 19.71) * 43758.5453) % 1 * 0.5 + 0.5;
+      for (let frame = 0; frame < 16; frame++) {
+        const t = Math.max(0, (frame - 4 * seed - x / 52) / 7);
+        if (t >= 1) continue;
+        const dx = Math.round(t * (8 + 26 * seed));
+        const dy = Math.round(t * (18 * Math.cos(x + y + seed * 12) - 32 * t));
+        for (let j = 0; j < 4 - t * 4; j++) {
+          for (let i = 0; i < 4 - t * 4; i++) {
+            const u = x + dx + i, v = y + dy + j;
+            if (u >= width || v < 0 || v >= height || Math.hypot(Math.max(0, Math.abs(u - 128) - 120), Math.max(0, Math.abs(v - 72) - 64)) > 8) continue;
+            const src = ((y + j) * width + x + i) * 3;
+            const dest = ((frame * height + v) * width + u) * 4;
+            for (let k = 0; k < 3; k++) pixels[dest + k] = Math.min(255,
+              before[src + k] * (1 - t) + after[src + k] * t + 95 * Math.sin(t * Math.PI));
+            pixels[dest + 3] = 255 * (1 - t);
+          }
+        }
+      }
+    }
+  }
+  const file = path.join(directory, 'dissolve.png');
+  await sharp(pixels, { raw: { width, height: height * 16, channels: 4 } }).png({ compressionLevel: 1 }).toFile(file);
+  return file;
+}

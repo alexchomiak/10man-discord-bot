@@ -148,9 +148,20 @@ function qualityHarness({ paused = false, live = false, filler = false, fail = f
   return { manager, link, active, queued, gap, get applied() { return applied; }, get pumped() { return pumped; } };
 }
 
-test('video quality reopens VOD at its position and preserves queue, transport, music and transition metadata', async () => {
+test('music caps the active format and saves video changes without interrupting a song', async () => {
   const h = qualityHarness();
   h.manager.musicMode = true;
+  assert.deepEqual(await h.manager.setVideoQuality({ height: 2160, bitrateKbps: 20000 }), { ok: true, restarted: false });
+  assert.deepEqual(h.manager._outputQuality(), { width: 1920, height: 1080, bitrateKbps: 4000, frameRate: 24 });
+  assert.deepEqual(h.manager._outputQuality(false), { width: 3840, height: 2160, bitrateKbps: 20000, frameRate: 30 });
+  assert.equal(h.applied, null);
+  assert.equal(h.pumped, 0);
+  await h.manager.setVideoQuality({ height: 720, bitrateKbps: 2000 });
+  assert.deepEqual(h.manager._outputQuality(), { width: 1280, height: 720, bitrateKbps: 2000, frameRate: 24 });
+});
+
+test('video quality reopens VOD at its position and preserves queue, transport and transition metadata', async () => {
+  const h = qualityHarness();
   const feeder = h.link.pipeline.feeder;
   const result = await h.manager.setVideoQuality({ height: 1440, bitrateKbps: 8000 });
   assert.equal(result.ok, true);
@@ -161,7 +172,7 @@ test('video quality reopens VOD at its position and preserves queue, transport, 
   assert.equal(h.link.pipeline.enqueue[2], h.queued);
   assert.equal(h.link.pipeline.enqueue[1].queueId, h.gap.queueId);
   assert.deepEqual(h.link.pipeline.enqueue[1].upNext, h.gap.upNext);
-  assert.equal(h.manager.musicMode, true);
+  assert.equal(h.manager.musicMode, false);
   assert.equal(h.pumped, 1);
 });
 
@@ -207,9 +218,14 @@ test('feeder quality updates video attributes and repair dimensions without repl
   assert.equal(feeder.width, 3840);
   assert.equal(feeder.connection._videoPacer, pacer);
   feeder.connection.mediaConnection.setVideoAttributes = (_, attr) => { if (attr.height === 720) throw new Error('failed'); attrs.push(attr); };
-  assert.throws(() => feeder.updateVideoQuality({ width: 1280, height: 720, bitrateKbps: 2000 }));
+  assert.throws(() => feeder.updateVideoQuality({ width: 1280, height: 720, bitrateKbps: 2000, frameRate: 24 }));
+  assert.equal(feeder.frameRate, 30);
+  assert.equal(attrs.at(-1).fps, 30);
   assert.equal(feeder.height, 2160);
   assert.equal(attrs.at(-1).height, 2160);
+  feeder.updateVideoQuality({ width: 1920, height: 1080, bitrateKbps: 4000, frameRate: 24 });
+  assert.equal(attrs.at(-1).fps, 24);
+  assert.equal(feeder.frameRate, 24);
 });
 
 

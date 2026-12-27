@@ -27,8 +27,7 @@ const { progressOverlayFilter } = require('./progressOverlay');
 const { createFillerArtwork, fillerCountdownFilter, workerDashboardUrl, createQrPreview } = require('./fillerArtwork');
 const { createMusicArtwork, updateMusicQueue, startMusicQueueFrames,
   stopMusicQueueFrames, musicQueueFilter } = require('./musicArtwork');
-const { skyFilter } = require('./musicSky');
-const { musicVisualizerFilter } = require('./musicVisualizer');
+const { musicSceneFilter } = require('./musicVisualizer');
 const { uploadStreamPreview, snapshotPreview, programmeImage, programmePreviewKey } = require('./streamPreview');
 
 function log(level, ...parts) {
@@ -178,8 +177,7 @@ class StreamManager {
     this._statusRateSample = null;
     this._statusRtcKbps = null;
     this._feederFactory = (streamer, videoModule) => new PersistentTrackFeeder({
-      streamer, videoModule, width: this.config.streamWidth || 1920,
-      height: this.config.streamHeight || 1080, bitrateKbps: this.config.streamBitrate || 4000, frameRate: this.config.streamFrameRate || 30,
+      streamer, videoModule, ...this._outputQuality(),
       videoCodec: this._outputCodec(),
       diagnostics: this.config.verbose === true || !!this.metricSink || this.appDiagnostics.active,
       transportLog: message => {
@@ -427,8 +425,7 @@ class StreamManager {
     return Number.isSafeInteger(level) && level >= 0 ? ['-compression_level:v', String(level)] : [];
   }
 
-  _encoder(videoModule, inputOnVaapi = false) {
-    const cfg = this.config;
+  _encoder(videoModule, inputOnVaapi = false, cfg = this.config) {
     const keyframeFrames = Math.max(1, Math.round(
       (cfg.streamFrameRate || 30) * (cfg.keyframeIntervalSec || 2)
     ));
@@ -480,8 +477,7 @@ class StreamManager {
     return videoModule.Encoders?.software?.({ x264: { preset: cfg.softwarePreset || 'superfast', tune: 'film' } }) || null;
   }
 
-  _baseScaleFilter(useVaapiFrames, height) {
-    const width = this.config.streamWidth || 1920;
+  _baseScaleFilter(useVaapiFrames, height, width = this.config.streamWidth || 1920) {
     return useVaapiFrames
       ? `scale_vaapi=w=${width}:h=${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12,` +
         `pad_vaapi=w=${width}:h=${height}:x=(ow-iw)/2:y=(oh-ih)/2`
@@ -490,7 +486,10 @@ class StreamManager {
   }
 
   _buildDashMerge(videoModule, videoUrl, audioUrl, startOffsetSec, singleOptions = null, piece = null) {
-    const cfg = this.config;
+    const musicMode = piece?.musicMode === true;
+    const quality = piece?.outputQuality || this._outputQuality(musicMode);
+    const cfg = musicMode ? { ...this.config, streamWidth: quality.width, streamHeight: quality.height,
+      streamFrameRate: quality.frameRate, streamBitrate: quality.bitrateKbps } : this.config;
     const ff = require('fluent-ffmpeg');
 
     const codec = this._outputCodec();
@@ -513,7 +512,6 @@ class StreamManager {
     const producerBufferBytes = Math.max(1, Math.round((cfg.pipelineBufferMb || 8) * 1024 * 1024));
     const output = new MeteredPassThrough({ highWaterMark: producerBufferBytes });
     const offset = Number.isFinite(startOffsetSec) && startOffsetSec > 0 ? Math.round(startOffsetSec) : 0;
-    const musicMode = piece?.musicMode === true;
     // Chromium's MediaRecorder produces VP8 WebM. VAAPI VP8 decode support
     // varies by device; software-decode this browser input and still use the
     // selected VAAPI output encoder through its upload filter.
@@ -636,16 +634,13 @@ class StreamManager {
           ? 'deinterlace_vaapi=mode=motion_adaptive:rate=frame:auto=1,'
           : 'bwdif=mode=send_frame:parity=auto:deint=interlaced,')
       : '';
-    const baseVideoFilter = deinterlaceFilter + this._baseScaleFilter(useVaapiFrames, height);
+    const baseVideoFilter = deinterlaceFilter + this._baseScaleFilter(useVaapiFrames, height, cfg.streamWidth);
     // A GPU-to-CPU transfer is needed only while a finite VOD overlay is
     // visible. With the preference off, retain the original all-VAAPI path.
     const videoFilter = musicMode && piece?.musicArtwork
-      ? `[0:v]${baseVideoFilter}[canvas];movie=${piece.musicArtwork.file}[art];` +
-        (piece.musicArtwork.sky ? skyFilter(piece.musicArtwork.sky, cfg.streamWidth || 1920, height, fps) + '[backdrop]' : '[canvas]') +
-        '[art]overlay=0:0:eof_action=repeat' +
-        (piece.musicArtwork.visualizer
-          ? '[base];' + musicVisualizerFilter({ width: cfg.streamWidth || 1920, height, fps, palette: piece.musicArtwork.palette }) + '[visual]null[stage];'
-          : '[stage];') +
+      ? `[0:v]${baseVideoFilter}[canvas];` +
+        musicSceneFilter(piece.musicArtwork, { width: cfg.streamWidth || 1920, height, fps,
+          durationSec: piece.totalDurationSec, offsetSec: offset, isLive: piece.isLive, standby: piece.isFiller }) +
         musicQueueFilter({ width: cfg.streamWidth || 1920, height, chaptered: piece.musicArtwork.chaptered }) +
         (cfg.videoEncoder === 'vaapi' ? ',format=nv12,hwupload' : '') + '[v]'
       : showProgress
@@ -659,7 +654,7 @@ class StreamManager {
           (piece.upNext ? `,${fillerCountdownFilter(piece.durationSec, cfg.streamWidth || 1920, height)}` : '')
         : baseVideoFilter;
     command.output(output).outputFormat('nut');
-    if (musicMode && piece?.musicArtwork) command.complexFilter(videoFilter, 'v');
+    if (musicMode && piece?.musicArtwork) command.addOutputOption('-filter_complex_threads', '2').complexFilter(videoFilter, 'v');
     else command.addOutputOption('-map 0:v:0').videoFilter(videoFilter);
     const benchmarkVideoOnly = piece?.benchmark?.stage === 'video-encode';
     if (benchmarkVideoOnly) command.noAudio();
@@ -690,7 +685,7 @@ class StreamManager {
     // fallback. H.264 retains the legacy software fallback.
     let encoderSettings = null;
     try {
-      const encoder = this._encoder(videoModule, useVaapiFrames && !showProgress);
+      const encoder = this._encoder(videoModule, useVaapiFrames && !showProgress, cfg);
       if (encoder) {
         if (typeof encoder === 'function') {
           const byCodec = encoder(bitrate, bitrateMax) || {};
@@ -1392,6 +1387,7 @@ class StreamManager {
       while (!p.closed && !link.paused && !p.qualityUpdating && p.enqueue.length) {
         const piece = p.enqueue.shift();
         piece.musicMode = this.musicMode;
+        piece.outputQuality = null;
         // Queue time is not playback time. This also makes recovery after an
         // external channel move resume from the position viewers last saw.
         piece.startedAt = Date.now();
@@ -1448,6 +1444,8 @@ class StreamManager {
               avatarUrl = this.client?.user?.displayAvatarURL?.({ size: 256, extension: 'png', format: 'png' }) ||
                 this.client?.user?.avatarURL?.({ size: 256, format: 'png' }) || null;
             } catch { /* Profile image is optional. */ }
+            const quality = this._outputQuality(true);
+            piece.outputQuality = quality;
             piece.musicArtwork = await createMusicArtwork({
               baseUrl: this.config.dashboardBaseUrl,
               accessCode: this.config.dashboardAccessCode,
@@ -1459,12 +1457,15 @@ class StreamManager {
               queue: p.enqueue,
               chapters: piece.chapters,
               getPosition: () => this.positionOf(piece),
-              width: this.config.streamWidth || 1920,
-              height: this.config.streamHeight || 1080,
+              width: quality.width, height: quality.height,
+              previous: !piece.isFiller && p.lastCover?.id !== piece.queueId ? p.lastCover : null,
+              effects: piece.isFiller ? undefined : this.config.visualizerQuality || 'balanced',
               visualizer: this.config.musicVisualizer !== false,
               signal: piece.control.signal
             });
-          }
+            p.lastCover = !piece.isFiller && piece.musicArtwork.cover
+              ? { id: piece.queueId, cover: piece.musicArtwork.cover } : null;
+          } else p.lastCover = null;
           if (piece.isFiller && !piece.musicMode && this.config.dashboardBaseUrl) {
             try {
               let avatarUrl = null;
@@ -1528,6 +1529,11 @@ class StreamManager {
             piece.streamUrl = piece.browserCapture.url;
             piece.isLive = true;
             log('info', `browser capture ready: audio=${piece.browserCapture.hasAudio ? 'captured' : 'silence'}`);
+          }
+          // Apply changes at the producer boundary, after the previous append drains.
+          const output = piece.outputQuality || this._outputQuality(piece.musicMode);
+          if (p.feeder?.updateVideoQuality && Object.keys(output).some(key => p.feeder[key] !== output[key])) {
+            await p.feeder.updateVideoQuality(output);
           }
           const result = piece.musicMode
             ? this._buildDashMerge(videoModule, piece.streamUrl || piece.videoUrl, piece.audioUrl,
@@ -2012,6 +2018,15 @@ class StreamManager {
     });
   }
 
+  // Keep the saved video preset separate from the format of the active producer.
+  _outputQuality(music = this.musicMode) {
+    const video = this.videoQuality();
+    const frameRate = this.config.streamFrameRate || 30;
+    if (!music) return { ...video, frameRate };
+    return { width: Math.min(video.width, 1920), height: Math.min(video.height, 1080),
+      frameRate: Math.min(frameRate, 24), bitrateKbps: Math.min(video.bitrateKbps, 4000) };
+  }
+
   videoQuality() {
     return { width: this.config.streamWidth || 1920, height: this.config.streamHeight || 1080,
       bitrateKbps: this.config.streamBitrate || 4000 };
@@ -2031,7 +2046,8 @@ class StreamManager {
       if (next.height === previous.height && bitrateKbps === previous.bitrateKbps) return { ok: true, restarted: false };
       const link = this.voiceLink;
       const pipeline = link?.pipeline;
-      if (!pipeline) {
+      if (!pipeline || this.musicMode) {
+        // Changing the saved preset during a song takes effect on the next producer.
         this.config = { ...this.config, streamWidth: next.width, streamHeight: height, streamBitrate: bitrateKbps };
         return { ok: true, restarted: false };
       }
@@ -2128,6 +2144,7 @@ class StreamManager {
     if (!link) return null;
     const piece = link.paused ? link.pausedSession : this.session;
     const current = piece ? this._queueItem(piece) : null;
+    const output = piece?.outputQuality || this._outputQuality();
     // ShareTV EPG refreshes replace contentTitle while the live session keeps
     // its original queue label. Publish the current programme to every player.
     if (current && (piece.shareTvChannel || piece.shareTvMetadata) && !piece.isFiller && piece.contentTitle) {
@@ -2169,9 +2186,7 @@ class StreamManager {
         .map(item => this._queueItem(item)),
       stats: {
         videoCodec: this._outputCodec(), videoEncoder: this.config.videoEncoder || 'software',
-        targetBitrateKbps: this.config.streamBitrate || 4000,
-        width: this.config.streamWidth || 1920, height: this.config.streamHeight || 1080,
-        fps: this.config.streamFrameRate || 30,
+        targetBitrateKbps: output.bitrateKbps, width: output.width, height: output.height, fps: output.frameRate,
         rtcBytesSent, rtcBitrateKbps: this._statusRtcKbps
       } };
   }
