@@ -285,8 +285,8 @@ test('category creates one player per worker and reuses renamed channels and off
   assert.equal(sent.length, 3);
 });
 
-test('category checks both audiences and rejects old threads and wrong worker channels', async () => {
-  const { deck, click, calls, cache, rules, status, edits } = categoryFixture();
+test('category rejects old threads, moved rooms and wrong worker channels', async () => {
+  const { deck, click, calls, cache } = categoryFixture();
   await deck.refresh();
   const room = cache.get('channel-1');
   const press = channel => click('pause', { channel, channelId: channel.id });
@@ -296,26 +296,58 @@ test('category checks both audiences and rejects old threads and wrong worker ch
   await press(room);
   assert.equal(calls.at(-1).op, 'pause');
   const count = calls.length;
-  room.permissionOverwrites = { cache: new Map() };
-  status.paused = true;
-  await press(room);
-  await deck.refresh();
-  assert.equal(calls.length, count);
-  assert.equal(edits.length, 0);
-  room.permissionOverwrites = { cache: rules };
-  rules.clear();
+  room.parentId = 'elsewhere';
   await press(room);
   assert.equal(calls.length, count);
 });
 
-test('category does not create chats without private access and Manage Channels', async () => {
-  const { deck, rules, created, category } = categoryFixture();
+test('category reports missing bot permissions and resumes without explicit visibility rules', async () => {
+  const { deck, rules, category, created } = categoryFixture();
+  const logs = [];
+  deck.log = (...args) => logs.push(args.join(' '));
+  rules.clear();
   category.permissionsFor = () => new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory, P.SendMessages]);
   await deck.refresh();
+  assert.match(logs.at(-1), /ManageChannels/);
   assert.equal(created.length, 0);
   deck.retryAt = 0;
   category.permissionsFor = () => new PermissionsBitField(P.Administrator);
+  await deck.refresh();
+  assert.equal(created.length, 2);
+  assert.ok(created.every(options => !('permissionOverwrites' in options)));
+});
+
+test('without a pinned category role, Discord visibility and the user allowlist govern access', async () => {
+  const { deck, rules, cache, click, calls } = categoryFixture();
+  deck.roleId = '';
   rules.clear();
   await deck.refresh();
-  assert.equal(created.length, 0);
+  const channel = cache.get('channel-1');
+  const context = { channel, channelId: channel.id, member: { roles: { cache: new Set() } } };
+  deck.allowedUserIds = ['someone-else'];
+  await click('pause', context);
+  assert.equal(calls.length, 0);
+  deck.allowedUserIds = [];
+  await click('pause', context);
+  assert.equal(calls.at(-1).op, 'pause');
+});
+
+test('a pinned category accepts other viewers but only the pinned role can operate the player', async () => {
+  const { deck, rules, sent, cache, click, calls, replies } = categoryFixture();
+  rules.set('viewer', { ...rules.get('role'), id: 'viewer' });
+  rules.set('member', { ...rules.get('role'), id: 'member', type: 1 });
+  await deck.refresh();
+  assert.equal(sent.length, 2);
+  const channel = cache.get('channel-1');
+  const context = { channel, channelId: channel.id };
+  await click('pause', { ...context, member: { roles: { cache: new Set(['viewer']) } } });
+  assert.match(replies.at(-1).content, /do not have access/);
+  assert.equal(calls.length, 0);
+  await click('pause', context);
+  assert.equal(calls.at(-1).op, 'pause');
+  channel.permissionOverwrites = { cache: new Map(rules) };
+  channel.permissionOverwrites.cache.set('outsider', { ...rules.get('role'), id: 'outsider' });
+  const before = calls.length;
+  await click('pause', context);
+  assert.ok(calls.length > before);
 });

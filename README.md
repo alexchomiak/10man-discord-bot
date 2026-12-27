@@ -252,10 +252,12 @@ The app bot accepts `/stream` and `/player`, then sends authenticated WebSocket 
 
 On the main app bot, choose where to put the Components V2 players.
 
-- **One text channel per bot** — Set `STREAM_CONTROL_CATEGORY_ID` to a private Discord category ID. Give the app bot **Manage Channels** on that category. It creates channels such as `#bot-one` and `#bot-two` under the category as workers connect. You can rename them. Keep the generated topic so the app can identify each worker after a restart. Category mode takes precedence over `STREAM_CONTROL_CHANNEL_ID` and leaves existing threads in place with their controls inactive.
+- **One text channel per bot** — Set `STREAM_CONTROL_CATEGORY_ID` to a Discord category ID. Give the app bot **Manage Channels** on that category. It creates channels such as `#bot-one` and `#bot-two` under the category as workers connect. You can rename them. Keep the generated topic so the app can identify each worker after a restart. Category mode takes precedence over `STREAM_CONTROL_CHANNEL_ID` and leaves existing threads in place with their controls inactive.
 - **One thread per bot** — Leave the category ID empty and set `STREAM_CONTROL_CHANNEL_ID` to a private text channel ID. Give the bot **Create Public Threads** and **Send Messages in Threads**. Existing player messages become compact links once the new player is ready. The bot reuses threads on restart and reopens archived threads unless locked.
 
-Deny **View Channel** to @everyone and explicitly allow one role on the chosen category or channel. Set `STREAM_CONTROL_ROLE_ID` to pin that role, otherwise the bot uses the sole allowed role. The app bot can have its own member override. Give it View Channel, Read Message History, Send Messages and optionally Attach Files for cached artwork. Keep child channel permissions synchronized with the category. Administrators retain Discord visibility. Controls check role membership and honor `STREAM_ALLOWED_USER_IDS` on every interaction.
+In category mode, Discord controls visibility. New channels inherit category permissions and the bot leaves manual channel overrides alone. Anyone who can see a panel can see its public web controller link. Set `STREAM_CONTROL_ROLE_ID` to restrict Discord controls to that role. Without it, anyone who can see the panel can use the controls, subject to `STREAM_ALLOWED_USER_IDS` and voice access checks.
+
+Thread mode still requires an explicit **View Channel** denial for @everyone and a grant for exactly one role on the parent channel. The app bot can have its own member override. In either mode, give the bot View Channel, Read Message History, Send Messages and optionally Attach Files for cached artwork.
 
 Private feedback clears after 8 seconds, canceled prompts after 2 seconds, unanswered confirmations after 2 minutes and queue editors 5 minutes after opening. Cleanup is best effort and timers do not survive bot restarts.
 
