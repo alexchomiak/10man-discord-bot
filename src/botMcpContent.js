@@ -87,7 +87,7 @@ function createContentSearch({ origin, jellyfin, youtube = searchYoutube, now = 
 
   const tool = {
     name: 'search-content',
-    description: 'Search YouTube and the configured Jellyfin library for playable videos, movies and episodes. Pass returned URLs to discord-control play or queue within 30 minutes.',
+    description: 'Search the content server for playable videos, movies, and episodes. Use the returned URLs with discord-control play or queue.',
     inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 2, maxLength: 120 } },
       required: ['query'], additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },

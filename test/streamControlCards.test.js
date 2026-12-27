@@ -28,7 +28,7 @@ function fixture() {
   const response = data => replies.push(JSON.parse(JSON.stringify(data)));
   const client = { user: { id: 'bot' }, channels: { fetch: async () => channel }, isReady: () => true };
   const thread = { type: ChannelType.PublicThread, parent: channel, parentId: channel.id, id: 'thread', ownerId: 'bot' };
-  deck.cards.set('one', { thread });
+  deck.cards.set('one', { room: thread });
   const click = (action, extra = {}) => deck.handle({ customId: 'deck|one|11|' + action,
     channel: thread, client, channelId: thread.id, guildId: 'guild', user: { id: 'user' }, member: { roles: { cache: new Set(['role']) } },
     message: { flags: { has: () => true } }, reply: response, update: response, showModal: response, editReply: response,
@@ -226,4 +226,96 @@ test('private receipts expire before confirmations and queue editors', async t =
   assert.deepEqual(deleted, ['pause', 'leave']);
   timers.get(300000)();
   assert.deepEqual(deleted, ['pause', 'leave', 'queue:0']);
+});
+
+function categoryFixture() {
+  const f = fixture();
+  const { channel, client, deck, broker, worker } = f;
+  const created = [], sent = [], edits = [];
+  const cache = new Map();
+  const category = { ...channel, id: 'category', type: ChannelType.GuildCategory,
+    guild: { channels: { cache, create: async options => {
+      created.push(options);
+      const history = new Map();
+      const room = { ...channel, ...options, id: 'channel-' + created.length,
+        parent: category, parentId: options.parent,
+        messages: { fetch: async () => history },
+        send: async data => {
+          sent.push(data);
+          const message = { author: client.user,
+            components: [new ContainerComponent(data.components[0].toJSON())],
+            async edit(payload) { edits.push(payload); return message; } };
+          history.set('panel', message);
+          return message;
+        } };
+      cache.set(room.id, room);
+      return room;
+    } } } };
+  cache.set('unrelated', { ...channel, name: 'bot-one', parentId: category.id });
+  client.channels.fetch = async id => id === category.id ? category : channel;
+  deck.categoryId = category.id;
+  deck.cards.clear();
+  deck.client = client;
+  const workers = [worker, { id: 'two', status: null }];
+  broker.listWorkers = () => workers;
+  broker.getWorker = id => workers.find(w => w.id === id);
+  return { ...f, category, cache, workers, created, sent, edits };
+}
+
+test('category creates one player per worker and reuses renamed channels and offline cards after restart', async () => {
+  const { deck, client, created, sent, edits, cache, workers, category } = categoryFixture();
+  await deck.refresh();
+  await deck.refresh();
+  assert.deepEqual(created.map(o => o.name), ['bot-one', 'bot-two']);
+  assert.ok(created.every(o => o.type === ChannelType.GuildText && o.parent === category.id));
+  assert.equal(sent.length, 2);
+  assert.equal(edits.length, 0);
+  cache.get('channel-1').name = 'cinema';
+  workers.pop();
+  deck.close();
+  deck.client = client;
+  await deck.refresh();
+  assert.equal(created.length, 2);
+  assert.equal(sent.length, 2);
+  assert.equal(edits.length, 2);
+  assert.match(JSON.stringify(edits[1]), /OFFLINE/);
+  cache.delete('channel-1');
+  await deck.refresh();
+  assert.equal(created.length, 3);
+  assert.equal(sent.length, 3);
+});
+
+test('category checks both audiences and rejects old threads and wrong worker channels', async () => {
+  const { deck, click, calls, cache, rules, status, edits } = categoryFixture();
+  await deck.refresh();
+  const room = cache.get('channel-1');
+  const press = channel => click('pause', { channel, channelId: channel.id });
+  await click('pause');
+  await press(cache.get('channel-2'));
+  assert.equal(calls.length, 0);
+  await press(room);
+  assert.equal(calls.at(-1).op, 'pause');
+  const count = calls.length;
+  room.permissionOverwrites = { cache: new Map() };
+  status.paused = true;
+  await press(room);
+  await deck.refresh();
+  assert.equal(calls.length, count);
+  assert.equal(edits.length, 0);
+  room.permissionOverwrites = { cache: rules };
+  rules.clear();
+  await press(room);
+  assert.equal(calls.length, count);
+});
+
+test('category does not create chats without private access and Manage Channels', async () => {
+  const { deck, rules, created, category } = categoryFixture();
+  category.permissionsFor = () => new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory, P.SendMessages]);
+  await deck.refresh();
+  assert.equal(created.length, 0);
+  deck.retryAt = 0;
+  category.permissionsFor = () => new PermissionsBitField(P.Administrator);
+  rules.clear();
+  await deck.refresh();
+  assert.equal(created.length, 0);
 });

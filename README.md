@@ -248,11 +248,16 @@ The launcher supervises the CS app bot and each streaming worker independently. 
 
 The app bot accepts `/stream` and `/player`, then sends authenticated WebSocket commands to the selected worker. Workers initiate the connection, so workers in the same container need no extra published port. Set one shared `STREAM_BROKER_SECRET`; the local broker URL defaults to `ws://127.0.0.1:8090`.
 
-#### Discord control channel
+#### Discord control channels
 
-Set `STREAM_CONTROL_CHANNEL_ID` on the main app bot to enable a persistent Components V2 player per worker. Use a dedicated private text channel. Deny **View Channel** to @everyone and explicitly allow one role. Set `STREAM_CONTROL_ROLE_ID` to pin that role, otherwise the bot uses the sole allowed role. The bot account can have its own member override. Give it View Channel, Read Message History, Send Messages, **Create Public Threads**, **Send Messages in Threads** and optionally Attach Files for cached artwork. Administrators retain Discord visibility. Controls check role membership and honor `STREAM_ALLOWED_USER_IDS` on every interaction.
+On the main app bot, choose where to put the Components V2 players.
 
-Each worker gets a thread visible to the private channel’s audience. Existing player messages become compact thread links once the new player is ready. The bot reuses threads on restart and reopens archived threads unless locked. Private feedback clears after 8 seconds, canceled prompts after 2 seconds, unanswered confirmations after 2 minutes and queue editors 5 minutes after opening. Cleanup is best effort and timers do not survive bot restarts.
+- **One text channel per bot** — Set `STREAM_CONTROL_CATEGORY_ID` to a private Discord category ID. Give the app bot **Manage Channels** on that category. It creates channels such as `#bot-one` and `#bot-two` under the category as workers connect. You can rename them. Keep the generated topic so the app can identify each worker after a restart. Category mode takes precedence over `STREAM_CONTROL_CHANNEL_ID` and leaves existing threads in place with their controls inactive.
+- **One thread per bot** — Leave the category ID empty and set `STREAM_CONTROL_CHANNEL_ID` to a private text channel ID. Give the bot **Create Public Threads** and **Send Messages in Threads**. Existing player messages become compact links once the new player is ready. The bot reuses threads on restart and reopens archived threads unless locked.
+
+Deny **View Channel** to @everyone and explicitly allow one role on the chosen category or channel. Set `STREAM_CONTROL_ROLE_ID` to pin that role, otherwise the bot uses the sole allowed role. The app bot can have its own member override. Give it View Channel, Read Message History, Send Messages and optionally Attach Files for cached artwork. Keep child channel permissions synchronized with the category. Administrators retain Discord visibility. Controls check role membership and honor `STREAM_ALLOWED_USER_IDS` on every interaction.
+
+Private feedback clears after 8 seconds, canceled prompts after 2 seconds, unanswered confirmations after 2 minutes and queue editors 5 minutes after opening. Cleanup is best effort and timers do not survive bot restarts.
 
 Cards reuse existing messages after restart, show the next five items, and update from broker snapshots. Pick a voice channel to join or switch. The channel must be in this server and accessible to both the worker and the member, within the worker’s configured server list. Workers active elsewhere are unavailable here. **Play** starts a link and **+ Add** queues another. **Queue** opens a private, paginated editor with Move to top, Up, Down and Remove. Mode changes and disconnects require confirmation. Music sends audio through voice and shows a visualizer, while Video sends audio with Go Live. Rich Presence follows the mode.
 

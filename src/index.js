@@ -273,6 +273,7 @@ const streamBroker = new StreamBroker({
 });
 const streamCards = new StreamControlCards({
   broker: streamBroker,
+  categoryId: process.env.STREAM_CONTROL_CATEGORY_ID?.trim(),
   channelId: process.env.STREAM_CONTROL_CHANNEL_ID?.trim(),
   roleId: process.env.STREAM_CONTROL_ROLE_ID?.trim(),
   lobbyId: config.partyLobbyChannelId,

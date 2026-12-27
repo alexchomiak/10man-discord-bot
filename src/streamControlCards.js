@@ -10,6 +10,7 @@ const {
 const { presenceText } = require('./streambot/presenceMetadata');
 const { artworkScope } = require('./presenceArtwork');
 
+const roomPrefix = botId => 'Stream controls • ' + botId + ' • ';
 const PREFIX = 'deck';
 const ephemeral = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } };
 const clean = (value, max = 90) => {
@@ -28,10 +29,10 @@ const button = (id, label, style = ButtonStyle.Secondary, disabled = false) =>
 const row = (...controls) => new ActionRowBuilder().addComponents(...controls);
 const sources = { youtube: 'YouTube', jellyfin: 'Jellyfin', sharetv: 'ShareTV', twitch: 'Twitch' };
 
-// Only publish to a private text channel with one audience role. The application
+// Only publish to a private channel with one audience role. The application
 // may have its own explicit grant. Administrators bypass Discord overwrites.
-function audience(channel, clientId, roleId) {
-  if (channel?.type !== ChannelType.GuildText) return null;
+function audience(channel, clientId, roleId, type = ChannelType.GuildText) {
+  if (channel?.type !== type) return null;
   const rules = channel.permissionOverwrites.cache;
   if (!rules.get(channel.guildId)?.deny.has(P.ViewChannel, false)) return null;
   const grants = [...rules.values()].filter(o => o.allow.has(P.ViewChannel, false) && o.id !== clientId);
@@ -160,14 +161,14 @@ function workerKey(message) {
 }
 
 class StreamControlCards {
-  constructor({ broker, channelId, roleId, lobbyId, baseUrl, randomCodes, allowedUserIds = [], log = console.warn }) {
-    Object.assign(this, { broker, channelId, roleId, lobbyId, baseUrl, randomCodes, allowedUserIds, log });
+  constructor({ broker, categoryId, channelId, roleId, lobbyId, baseUrl, randomCodes, allowedUserIds = [], log = console.warn }) {
+    Object.assign(this, { broker, categoryId, channelId, roleId, lobbyId, baseUrl, randomCodes, allowedUserIds, log });
     this.cards = new Map();
     this.pending = new Set();
   }
 
   start(client) {
-    if (!this.channelId || !this.broker.enabled) return;
+    if (!(this.categoryId || this.channelId) || !this.broker.enabled) return;
     this.close();
     this.client = client;
     this.timer = setInterval(() => void this.refresh(), 5000);
@@ -205,7 +206,7 @@ class StreamControlCards {
     if (!entry.anchor) entry.anchor = await channel.send(launcher(id));
     const { anchor } = entry;
     // Threads started from messages share their ID, including after archival.
-    if (!entry.thread) {
+    if (!entry.room) {
       const thread = anchor.hasThread
         ? await this.client.channels.fetch(anchor.id)
         : await anchor.startThread({ name: 'Worker ' + id, autoArchiveDuration: 1440 });
@@ -213,65 +214,108 @@ class StreamControlCards {
           thread.ownerId !== this.client.user.id || thread.id !== anchor.id) {
         throw new Error('Unexpected control thread');
       }
-      entry.thread = thread;
+      entry.room = thread;
     }
-    const { thread } = entry;
+    const thread = entry.room;
     if (thread.locked) throw new Error('Control thread is locked');
     if (thread.archived) await thread.setArchived(false);
-    if (!entry.scanned) {
-      for await (const message of this.history(thread)) {
-        if (workerKey(message) === id) {
-          entry.message = message;
-          break;
-        }
-      }
-      entry.scanned = true;
+  }
+
+  async ensureRoom(category, id, entry, role, rooms) {
+    const bot = this.client.user;
+    const matches = rooms.get(id) || [];
+    if (matches.length > 1) throw new Error('Duplicate worker channels');
+    const room = matches[0] || await category.guild.channels.create({
+      name: 'bot-' + id.toLowerCase(), type: ChannelType.GuildText, parent: category.id,
+      topic: roomPrefix(bot.id) + id, reason: 'Dedicated worker controls'
+    });
+    if (room.parentId !== category.id || !audience(room, bot.id, role) ||
+        !room.permissionsFor(bot).has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory])) {
+      throw new Error('Check worker channel privacy and permissions');
     }
+    if (entry.room?.id !== room.id) {
+      entry.artworkScope = null;
+      entry.message = null;
+      entry.signature = null;
+      entry.scanned = false;
+    }
+    entry.room = room;
+  }
+
+  async restorePanel(entry, id) {
+    if (entry.scanned) return;
+    for await (const message of this.history(entry.room)) {
+      if (workerKey(message) === id) {
+        entry.message = message;
+        break;
+      }
+    }
+    entry.scanned = true;
   }
 
   async refresh() {
     if (this.refreshing || !this.client?.isReady() || Date.now() < this.retryAt) return;
     this.refreshing = true;
     try {
-      const channel = await this.client.channels.fetch(this.channelId);
-      if (!audience(channel, this.client.user.id, this.roleId) ||
-          !channel.permissionsFor(this.client.user).has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.CreatePublicThreads, P.SendMessagesInThreads])) {
+      const channel = await this.client.channels.fetch(this.categoryId || this.channelId);
+      const type = this.categoryId ? ChannelType.GuildCategory : ChannelType.GuildText;
+      const role = audience(channel, this.client.user.id, this.roleId, type);
+      const required = this.categoryId ? [P.ManageChannels] : [P.CreatePublicThreads, P.SendMessagesInThreads];
+      if (!role || !channel.permissionsFor(this.client.user).has([P.ViewChannel, P.SendMessages, P.ReadMessageHistory, ...required])) {
         throw new Error('Check private channel, role and bot permissions.');
       }
-      if (!this.loaded) await this.restore(channel);
+      if (!this.loaded && !this.categoryId) await this.restore(channel);
       const ids = new Set([...this.cards.keys(), ...this.broker.listWorkers().map(w => w.id).sort()]);
+      const rooms = new Map();
+      if (this.categoryId) {
+        const prefix = roomPrefix(this.client.user.id);
+        for (const child of channel.guild.channels.cache.values()) {
+          if (child.parentId !== channel.id || child.type !== ChannelType.GuildText || !child.topic?.startsWith(prefix)) continue;
+          const key = child.topic.slice(prefix.length);
+          if (!/^[a-zA-Z0-9_-]{1,32}$/.test(key)) continue;
+          ids.add(key);
+          if (!rooms.has(key)) rooms.set(key, []);
+          rooms.get(key).push(child);
+        }
+      }
       for (const id of ids) {
-        if (!this.client || !audience(channel, this.client.user.id, this.roleId)) break;
+        if (!this.client || !audience(channel, this.client.user.id, role, type)) break;
         const worker = this.broker.getWorker(id);
-        const scope = worker?.status?.guildId === channel.guildId && artworkScope(worker.status);
-        const bytes = scope && channel.permissionsFor(this.client.user).has(P.AttachFiles) && this.broker.getCurrentPresenceArtwork(id, scope);
-        const previous = this.cards.get(id);
-        const publicId = this.randomCodes ? this.broker.publicAccessCode(id) : id;
-        const payload = card(id, worker, channel.guildId, bytes ? 'attachment://cover.jpg' : null,
-          workerDashboardUrl(this.baseUrl, publicId));
-        const signature = JSON.stringify([payload.components, bytes && scope]);
-        const entry = previous || {};
+        const entry = this.cards.get(id) || {};
+        if (Date.now() < entry.retryAt) continue;
         this.cards.set(id, entry);
         try {
-          await this.ensureThread(channel, id, entry);
+          if (this.categoryId) await this.ensureRoom(channel, id, entry, role, rooms);
+          else await this.ensureThread(channel, id, entry);
+          await this.restorePanel(entry, id);
+          if (!this.client || !audience(channel, this.client.user.id, role, type)) break;
+          if (this.categoryId && (entry.room.parentId !== channel.id || !audience(entry.room, this.client.user.id, role))) continue;
+          const scope = worker?.status?.guildId === channel.guildId && artworkScope(worker.status);
+          const bytes = scope && (this.categoryId ? entry.room : channel).permissionsFor(this.client.user).has(P.AttachFiles) && this.broker.getCurrentPresenceArtwork(id, scope);
+          const publicId = this.randomCodes ? this.broker.publicAccessCode(id) : id;
+          const payload = card(id, worker, channel.guildId, bytes ? 'attachment://cover.jpg' : null,
+            workerDashboardUrl(this.baseUrl, publicId));
+          const signature = JSON.stringify([payload.components, bytes && scope]);
           if (signature !== entry.signature) {
             const retained = bytes && scope === entry.artworkScope && entry.message.attachments?.first();
             payload.attachments = retained ? [{ id: retained.id }] : [];
             if (bytes && !retained) payload.files = [{ attachment: bytes, name: 'cover.jpg' }];
-            entry.message = entry.message ? await entry.message.edit(payload) : await entry.thread.send(payload);
+            entry.message = entry.message ? await entry.message.edit(payload) : await entry.room.send(payload);
             entry.signature = signature;
             entry.artworkScope = bytes ? scope : null;
           }
+          if (this.categoryId) continue;
           // Replace legacy panels only once the worker's new controls are ready.
-          const link = launcher(id, entry.thread.id);
+          const link = launcher(id, entry.room.id);
           if (entry.anchor.components[0]?.content !== link.components[0].data.content) {
             entry.anchor = await entry.anchor.edit(link);
           }
         } catch (error) {
-          this.log('[stream-cards] Could not update worker thread', id, error.code || error.name);
+          this.log('[stream-cards] Could not update worker controls', id, error.code || error.name);
           this.cards.delete(id);
           this.loaded = false;
-          this.retryAt = Date.now() + 30000;
+          if (!this.categoryId) this.retryAt = Date.now() + 30000;
+          else this.cards.set(id, { retryAt: Date.now() + 30000 });
         }
       }
     } catch (error) {
@@ -284,15 +328,20 @@ class StreamControlCards {
     if (!i.customId?.startsWith(PREFIX + '|')) return false;
     const [, workerId, from, action] = i.customId.split('|');
     const prefix = [PREFIX, workerId, from, ''].join('|');
-    const role = audience(i.channel?.parent, i.client.user.id, this.roleId);
+    const role = this.categoryId
+      ? audience(i.channel?.parent, i.client.user.id, this.roleId, ChannelType.GuildCategory)
+      : audience(i.channel?.parent, i.client.user.id, this.roleId);
+    const validRoom = this.categoryId
+      ? i.channel?.parentId === this.categoryId && audience(i.channel, i.client.user.id, role)
+      : this.channelId && i.channel?.type === ChannelType.PublicThread && i.channel.parentId === this.channelId;
     const reply = async content => {
       if (i.deferred) await i.editReply({ content, components: [], allowedMentions: { parse: [] } });
       else await i.reply({ ...ephemeral, content });
       dismiss(i);
       return true;
     };
-    if (!this.channelId || i.channel?.type !== ChannelType.PublicThread || i.channel.parentId !== this.channelId ||
-        this.cards.get(workerId)?.thread?.id !== i.channelId || !role || !i.member?.roles?.cache?.has(role) ||
+    if (!validRoom ||
+        this.cards.get(workerId)?.room?.id !== i.channelId || !role || !i.member?.roles?.cache?.has(role) ||
         (this.allowedUserIds.length && !this.allowedUserIds.includes(i.user.id))) return reply('You do not have access to this player.');
     const worker = this.broker.getWorker(workerId);
     const status = worker?.status;
