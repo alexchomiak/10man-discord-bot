@@ -40,7 +40,7 @@ test('catalog authenticates with headers and projects safe metadata', async () =
   assert.ok(calls[0].options.signal instanceof AbortSignal);
   assert.equal(new URL(catalog.downloadUrl(id(1))).pathname, `/prefix/Items/${id(1)}/Download`);
   await catalog.search('movie', { titlesOnly: true });
-  assert.equal(calls[1].url.searchParams.get('IncludeItemTypes'), 'Movie,Series');
+  assert.equal(calls[1].url.searchParams.get('IncludeItemTypes'), 'Movie,Series,Playlist');
   assert.equal(calls[1].url.searchParams.get('EnableImages'), 'true');
 });
 test('season episodes paginate to completion and sort episode numbers', async () => {
@@ -79,7 +79,7 @@ test('seasons endpoint returns a complete unpaginated list and search includes e
   assert.equal(calls[0].url.searchParams.has('StartIndex'), false);
   assert.equal(calls[0].url.searchParams.has('Limit'), false);
   await catalog.search('show');
-  assert.equal(calls[1].url.searchParams.get('IncludeItemTypes'), 'Movie,Series,Episode');
+  assert.equal(calls[1].url.searchParams.get('IncludeItemTypes'), 'Movie,Series,Episode,Playlist');
 });
 test('known season avoids a repeated item request and validates identity', async () => {
   const { catalog, calls } = client(() => ({ Items: [raw(1)], TotalRecordCount: 1 }));
@@ -118,4 +118,16 @@ test('item lookup uses API-key compatible collection endpoint and exact IDs', as
   } });
   await catalog.item(id(1));
   assert.equal(requested.searchParams.get('UserId'), id(9));
+});
+
+test('playlist browse preserves ordered repeats across pages and filters playlist-only search', async () => {
+  const { catalog, calls } = client(url => {
+    if (!url.pathname.includes('/Playlists/')) return { Items: [raw(9, 'Playlist')] };
+    const ids = url.searchParams.get('StartIndex') === '0' ? [2, 1] : [2];
+    return { Items: ids.map(n => raw(n, 'Movie', { PlaylistItemId: url.searchParams.get('StartIndex') + n })), TotalRecordCount: 3 };
+  });
+  await catalog.search('movie', { type: 'playlist' });
+  assert.equal(calls[0].url.searchParams.get('IncludeItemTypes'), 'Playlist');
+  assert.deepEqual((await catalog.playlistItems(id(9))).map(item => item.id), [id(2), id(1), id(2)]);
+  assert.equal(calls[1].url.pathname, '/prefix/Playlists/' + id(9) + '/Items');
 });

@@ -3,7 +3,8 @@
 const { randomUUID } = require('node:crypto');
 const { PartyError } = require('./partyManager');
 const { isJellyfinId } = require('./jellyfinCatalog');
-const { searchYoutube } = require('./youtubeSearch');
+const { searchDescription } = require('./searchDescription');
+const { searchYoutube, mediaUrl } = require('./youtubeSearch');
 
 const TTL = 30 * 60 * 1000;
 
@@ -29,17 +30,17 @@ function createContentSearch({ origin, jellyfin, youtube = searchYoutube, now = 
     }
   }
 
-  async function search({ query }, principal) {
+  async function search({ query, type = 'all' }, principal) {
     const text = query.trim();
     if (text.length < 2 || text.length > 120 || text.includes('\0')) throw new PartyError('Enter a search query of 2–120 characters.');
-    const tasks = [async () => (await youtube(text))
-      .filter(item => /^[\w-]{11}$/.test(item.id))
-      .map(item => [item, 'https://www.youtube.com/watch?v=' + item.id])];
-    if (jellyfin?.enabled) tasks.push(async () => (await jellyfin.search(text))
-      .filter(item => ['Movie', 'Episode'].includes(item.type) && isJellyfinId(item.id))
-      .map(item => [item, { itemId: item.id }]));
+    const tasks = [async () => (await youtube(text, { type }))
+      .map(item => [item, mediaUrl(item.id, item.type)])
+      .filter(([, url]) => url)];
+    if (jellyfin?.enabled) tasks.push(async () => (await jellyfin.search(text, { type }))
+      .filter(item => ['Movie', 'Episode', 'Playlist'].includes(item.type) && isJellyfinId(item.id))
+      .map(item => [{ ...item, type: item.type === 'Playlist' ? 'playlist' : 'static-content' }, { itemId: item.id }]));
     const results = await Promise.allSettled(tasks.map(task => task()));
-    const lists = results.filter(r => r.status === 'fulfilled').map(r => r.value.slice(0, 10));
+    const lists = results.filter(r => r.status === 'fulfilled').map(r => r.value.filter(([item]) => type === 'all' || (item.type || 'static-content') === type).slice(0, 10));
     if (!lists.some(list => list.length) && lists.length !== tasks.length) throw new PartyError('Content search is unavailable. Try again.');
     prune();
     const size = lists.reduce((count, list) => count + list.length, 0);
@@ -62,8 +63,8 @@ function createContentSearch({ origin, jellyfin, youtube = searchYoutube, now = 
         const [item, source] = list[i];
         const url = prefix + randomUUID();
         mappings.set(url, { source, until, subject: principal?.subject });
-        const result = { title: display(item.title === 'YouTube video' ? '' : item.title, 300) || 'Untitled', url,
-          description: display(item.description || item.overview, 400),
+        const result = { type: item.type === 'playlist' ? 'playlist' : 'static-content', title: display(item.title === 'YouTube video' ? '' : item.title, 300) || 'Untitled', url,
+          description: display(searchDescription(item.description || item.overview, 400), 400),
           durationSec: Number.isFinite(item.durationSec) ? item.durationSec : null };
         if (item.seriesTitle) result.seriesTitle = display(item.seriesTitle, 200);
         for (const key of ['year', 'seasonNumber', 'episodeNumber']) {
@@ -87,8 +88,9 @@ function createContentSearch({ origin, jellyfin, youtube = searchYoutube, now = 
 
   const tool = {
     name: 'search-content',
-    description: 'Search the content server for playable videos, movies, and episodes. Use the returned URLs with discord-control play or queue.',
-    inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 2, maxLength: 120 } },
+    description: 'Search the content server for videos, movies, episodes, and playlists. Omit type to search both formats. Use the returned URLs with discord-control play or queue.',
+    inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 2, maxLength: 120 },
+      type: { type: 'string', enum: ['static-content', 'playlist'] } },
       required: ['query'], additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     handler: search

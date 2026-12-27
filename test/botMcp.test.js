@@ -86,9 +86,10 @@ test('configured MCP publishes standalone search-content and discord-control', a
   assert.deepEqual(response.result.tools.map(tool => tool.name), ['discord-control', 'search-content']);
   const search = response.result.tools[1];
   assert.doesNotMatch(search.description, /jellyfin|youtube/i);
+  assert.deepEqual(search.inputSchema.properties.type.enum, ['static-content', 'playlist']);
   assert.equal(search.annotations.readOnlyHint, true);
   assert.deepEqual(search.inputSchema.required, ['query']);
-  assert.deepEqual(Object.keys(search.inputSchema.properties), ['query']);
+  assert.deepEqual(Object.keys(search.inputSchema.properties), ['query', 'type']);
   assert.deepEqual(response.result.tools[0].inputSchema.properties.command.enum, [
     'list', 'party-create', 'move', 'party-split',
     'search-members', 'set-member-nickname', 'disconnect-member', 'list-roles', 'move-role', 'create-role', 'edit-role', 'delete-role', 'assign-role', 'remove-role',

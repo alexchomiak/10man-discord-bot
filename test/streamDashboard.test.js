@@ -47,7 +47,7 @@ test('YouTube search results expose only playable URLs and safe display metadata
     { id: 'invalid', title: 'Bad' },
     { id: 'lmnopqrstuv', availability: 'private', title: 'Private' }
   ]);
-  assert.deepEqual(results, [{ id: 'abcdefghijk', url: 'https://www.youtube.com/watch?v=abcdefghijk',
+  assert.deepEqual(results, [{ id: 'abcdefghijk', type: 'static-content', url: 'https://www.youtube.com/watch?v=abcdefghijk',
     title: 'A song', description: 'One two', durationSec: 91,
     thumbnail: 'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg' }]);
 });
@@ -156,7 +156,7 @@ test('dashboard authenticates reads and commands, routes moves/reorders, and fal
   const dashboard = createStreamDashboard({ broker, client, password: 'CaseSensitivePassword',
     configuredWorkerIds: ['one','two'], channelIds: [channelId],
     host: '127.0.0.1', port: 0, staticDir, log: () => {},
-    searchYoutube: async (query, { page }) => { searches.push({ query, page }); return [{ title: 'Found', url: 'https://www.youtube.com/watch?v=abcdefghijk' }]; } });
+    searchYoutube: async (query, { page, type }) => { searches.push({ query, page, type }); return [{ title: 'Found', url: 'https://www.youtube.com/watch?v=abcdefghijk' }]; } });
   dashboard.listen(); await once(dashboard.server, 'listening');
   t.after(() => dashboard.close());
   const base = `http://127.0.0.1:${dashboard.server.address().port}`;
@@ -282,7 +282,10 @@ test('dashboard authenticates reads and commands, routes moves/reorders, and fal
   assert.equal((await publicFetch('/api/public/one/actions', { operation: 'set-queue-limit', limit: 250 })).status, 403);
   assert.equal((await publicFetch('/api/public/one/search?q=x')).status, 400);
   assert.deepEqual((await (await publicFetch('/api/public/one/search?q=music')).json()).results.map(item => item.title), ['Found']);
-  assert.deepEqual(searches, [{ query: 'music', page: 1 }, { query: 'music', page: 2 }, { query: 'music', page: 1 }]);
+  assert.equal((await publicFetch('/api/public/one/search?q=music&type=playlist')).status, 200);
+  assert.equal((await request('/api/workers/one/search?q=music&type=bad')).status, 400);
+  assert.deepEqual(searches, [{ query: 'music', page: 1, type: 'all' }, { query: 'music', page: 2, type: 'all' },
+    { query: 'music', page: 1, type: 'all' }, { query: 'music', page: 1, type: 'playlist' }]);
   assert.equal((await publicFetch('/api/public/two/search?q=music')).status, 404);
   const scopedPlay = await (await publicFetch('/api/public/one/actions', { operation: 'play',
     source: 'https://youtube.com/watch?v=test', guildId: externalGuildId, channelId: externalChannelId })).json();
@@ -645,4 +648,20 @@ test('MCP routes are reserved before static assets for disabled, invalid and OAu
   assert.equal((await result.json()).result.protocolVersion, '2025-11-25');
   assert.equal((await fetch(base + '/api/state')).status, 401);
   assert.equal((await fetch(base + '/')).status, 404);
+});
+
+test('mixed search distinguishes playlists from channels and cleans descriptions before truncation', () => {
+  const id = 'PLabcdefghijk1234567890';
+  const url = 'https://www.youtube.com/playlist?list=' + id;
+  const results = normalizeResults([
+    { id, url, title: 'Tutorials', ie_key: 'YoutubeTab', description: 'YouTube lessons https://example.org/a www.example.org youtu.be/123 #YouTube' },
+    { id: 'UCabcdefghijk1234567890', ie_key: 'YoutubeTab', url: 'https://www.youtube.com/channel/UCabcdefghijk1234567890' },
+    { id, url: 'https://evil.test/playlist?list=' + id },
+    { id: 'abcdefghijk', description: 'Watch on YOUTUBE //example.com/path or example.org' }
+  ]);
+  assert.deepEqual(results.map(x => x.type), ['playlist', 'static-content']);
+  assert.equal(results[0].url, url);
+  assert.equal(results[0].thumbnail, null);
+  assert.equal(results[0].description, 'lessons');
+  assert.equal(results[1].description, 'Watch on or');
 });

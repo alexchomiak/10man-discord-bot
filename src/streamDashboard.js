@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { StreamSchedules } = require('./streamSchedules');
-const { searchYoutube: defaultSearchYoutube } = require('./youtubeSearch');
+const { searchYoutubePage: defaultSearchYoutube } = require('./youtubeSearch');
 const { createJellyfinCatalog, isJellyfinId } = require('./jellyfinCatalog');
 const { parseExternalChannels } = require('./externalChannels');
 const { sanitizeAvailableChannels } = require('./workerChannels');
@@ -463,6 +463,8 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (!scopedWorker && !broker.getWorker(searchMatch[1])) return json(res, 404, { error: 'Worker unavailable.' });
         const query = String(url.searchParams.get('q') || '').trim();
         if (query.length < 2 || query.length > 120) return json(res, 400, { error: 'Search must be 2–120 characters.' });
+        const type = url.searchParams.get('type') || 'all';
+        if (!['all', 'playlist', 'static-content'].includes(type)) return json(res, 400, { error: 'Invalid search type.' });
         const page = Number(url.searchParams.get('page') || 1);
         if (!Number.isInteger(page) || page < 1 || page > 20) return json(res, 400, { error: 'Invalid search page.' });
         if (scopedWorker && recordFailure(req, publicSearches) > 20) {
@@ -471,14 +473,14 @@ function createStreamDashboard({ broker, client, getClient = () => client, passw
         if (searchesInFlight >= 3) return json(res, 429, { error: 'Search is busy. Try again shortly.' });
         searchesInFlight++;
         try {
-          const results = await searchYoutube(query, { page });
+          const searchPage = await searchYoutube(query, { page, type });
           if (scopedWorker) {
             const current = publicWorkerFor(scopedMatch[1]);
             if (!current || current.id !== scopedWorker.id || current.connectedAt !== scopedWorker.connectedAt) {
               return json(res, 404, { error: 'Player unavailable.' });
             }
           }
-          return json(res, 200, { results });
+          return json(res, 200, Array.isArray(searchPage) ? { results: searchPage } : searchPage);
         } catch (error) {
           return json(res, 502, { error: error.message || 'YouTube search failed.' });
         } finally { searchesInFlight--; }

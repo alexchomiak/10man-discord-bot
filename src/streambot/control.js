@@ -363,14 +363,20 @@ class StreamControl {
         let items;
         try {
           const item = await this.jellyfinCatalog.item(payload.itemId);
-          items = item.type === 'Season' ? await this.jellyfinCatalog.episodes(item.id, item) : [item];
+          items = item.type === 'Season' ? await this.jellyfinCatalog.episodes(item.id, item)
+            : item.type === 'Playlist' ? await this.jellyfinCatalog.playlistItems(item.id) : [item];
         } catch (error) {
           const message = error?.code === 'JELLYFIN_ITEM_NOT_FOUND' ? 'Jellyfin item was not found in the configured library.'
             : error?.code === 'JELLYFIN_DEPENDENCY' && error.reason === 'authentication' ? 'Jellyfin rejected the worker’s API credentials.'
               : 'The worker could not read this item from Jellyfin.';
           return this._result(false, message, { detail: { reason: 'jellyfin-lookup' } });
         }
-        if (!items.length || items.some(entry => !['Movie', 'Episode'].includes(entry.type))) return this._result(false, 'Jellyfin item has no playable movies or episodes.');
+        if (!items.length || items.some(entry => !['Movie', 'Episode', 'Video', 'MusicVideo', 'Audio'].includes(entry.type))) {
+          return this._result(false, 'This library selection is empty or contains unsupported items.');
+        }
+        if (!this.streamManager.musicMode && items.some(entry => entry.type === 'Audio')) {
+          return this._result(false, 'Switch to music mode to queue audio tracks.');
+        }
         try {
           const entries = items.map(entry => ({ sourceInput: `jellyfin:${entry.id}`, sourceKind: 'jellyfin',
             title: entry.title, totalDurationSec: entry.durationSec }));

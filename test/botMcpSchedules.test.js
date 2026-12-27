@@ -272,8 +272,8 @@ test('combined content search keeps private metadata out of results and resolves
   assert.doesNotMatch(JSON.stringify(result), /youtube|jellyfin|private|secret|abcdefghijk|ffffffff/i);
   const [clip, pilot] = result.query_results;
   for (const { url } of result.query_results) assert.match(url, /^https:\/\/discord\.example\/content\/[a-f0-9-]{36}$/);
-  assert.deepEqual(clip, { title: 'Clip', description: 'Details', durationSec: 90, url: clip.url });
-  assert.deepEqual(pilot, { title: 'Pilot', description: 'Story', durationSec: 600, url: pilot.url,
+  assert.deepEqual(clip, { type: 'static-content', title: 'Clip', description: 'Details', durationSec: 90, url: clip.url });
+  assert.deepEqual(pilot, { type: 'static-content', title: 'Pilot', description: 'Story', durationSec: 600, url: pilot.url,
     year: 2020, seriesTitle: 'Show', seasonNumber: 1, episodeNumber: 1 });
   await run('queue', { ...target, source: pilot.url });
   assert.equal(calls[0][0], 'queue-jellyfin');
@@ -294,4 +294,26 @@ test('combined content search keeps private metadata out of results and resolves
   assert.equal((await search({ query: 'show' })).query_results.length, 1);
   options.jellyfin.search = options.youtube;
   await assert.rejects(search({ query: 'show' }), /Content search is unavailable/);
+});
+
+test('playlist search maps both catalogs without leaking direct links or IDs', async () => {
+  const { createContentSearch } = require('../src/botMcpContent');
+  const id = 'PL123456789abcdef', libraryId = 'e'.repeat(32);
+  const { tool, resolve } = createContentSearch({ origin: 'https://example.org',
+    youtube: async (_, { type }) => {
+      assert.equal(type, 'playlist');
+      return [{ type, id, title: 'Course', description: 'Part one YouTube https://youtu.be/abc' },
+        { id: 'abcdefghijk', title: 'Single' }];
+    },
+    jellyfin: { enabled: true, search: async () => [
+      { type: 'Playlist', id: libraryId, title: 'Tutorials', overview: 'yOuTube example.org/demo Episodes' }
+    ] }
+  });
+  const principal = { subject: 'owner' };
+  const { query_results: rows } = await tool.handler({ query: 'course', type: 'playlist' }, principal);
+  assert.deepEqual(rows.map(row => row.type), ['playlist', 'playlist']);
+  assert.deepEqual(rows.map(row => row.description), ['Part one', 'Episodes']);
+  assert.doesNotMatch(JSON.stringify(rows), /youtube|jellyfin|PL123456|eeeeeeeeeeeeeeee|\/demo/i);
+  assert.equal(resolve(rows[0].url, principal), 'https://www.youtube.com/playlist?list=' + id);
+  assert.deepEqual(resolve(rows[1].url, principal), { itemId: libraryId });
 });

@@ -1169,7 +1169,7 @@ async function resolveSource(input, config) {
     try {
       const catalog = require('../jellyfinCatalog').createJellyfinCatalog();
       const item = await catalog.item(raw.slice('jellyfin:'.length));
-      if (!['Movie', 'Episode'].includes(item.type)) throw new Error('Unsupported item');
+      if (!['Movie', 'Episode', 'Video', 'MusicVideo', 'Audio'].includes(item.type)) throw new Error('Unsupported item');
       return jellyfinResolved(item, catalog);
     } catch { return { kind: 'jellyfin', available: false, note: 'Jellyfin item is unavailable.' }; }
   }

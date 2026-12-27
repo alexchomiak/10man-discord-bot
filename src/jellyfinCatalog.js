@@ -1,9 +1,10 @@
 'use strict';
 
 const { presenceText } = require('./streambot/presenceMetadata');
+const { searchDescription } = require('./searchDescription');
 const MAX_ITEMS = 1000;
 const PAGE_SIZE = 100;
-const TYPES = new Set(['Movie', 'Series', 'Season', 'Episode']);
+const TYPES = new Set(['Movie', 'Series', 'Season', 'Episode', 'Playlist', 'Audio', 'MusicVideo', 'Video']);
 function isJellyfinId(value) {
   return typeof value === 'string' && /^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(value);
 }
@@ -26,7 +27,7 @@ function catalogItem(raw) {
     durationSec: Number.isFinite(ticks) && ticks > 0 ? Math.round(ticks / 10000000) : null,
     seriesId: raw.SeriesId ? jellyfinId(raw.SeriesId) : null,
     seasonId: raw.SeasonId ? jellyfinId(raw.SeasonId) : null,
-    overview: presenceText(raw.Overview).slice(0, 2000),
+    overview: searchDescription(raw.Overview, 2000),
     imageTag: typeof raw.ImageTags?.Primary === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(raw.ImageTags.Primary) ? raw.ImageTags.Primary : null
   };
 }
@@ -78,7 +79,7 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
       throw error;
     }
   }
-  async function list(path, params, { complete = true, paginated = true } = {}) {
+  async function list(path, params, { complete = true, paginated = true, playlist = false } = {}) {
     const found = [];
     const seen = new Set();
     for (let start = 0; ; start = found.length) {
@@ -88,8 +89,9 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
       if (complete && Number(data.TotalRecordCount) > MAX_ITEMS) throw new Error('Jellyfin collection exceeds 1000 items');
       for (const raw of data.Items) {
         const item = catalogItem(raw);
-        if (seen.has(item.id)) throw new Error('Incomplete Jellyfin catalog response');
-        seen.add(item.id); found.push(item);
+        const key = playlist ? raw.PlaylistItemId || item.id : item.id;
+        if (seen.has(key)) throw new Error('Incomplete Jellyfin catalog response');
+        seen.add(key); found.push(item);
         if (found.length > MAX_ITEMS) throw new Error('Jellyfin collection exceeds 1000 items');
       }
       if (!paginated && Number(data.TotalRecordCount) > found.length) throw new Error('Incomplete Jellyfin catalog response');
@@ -122,10 +124,15 @@ function createJellyfinCatalog({ baseUrl = process.env.JELLYFIN_BASE_URL, apiKey
     (a.episodeNumber ?? Infinity) - (b.episodeNumber ?? Infinity) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
   return {
     enabled,
-    async search(query, { titlesOnly = false } = {}) {
+    async search(query, { titlesOnly = false, type = 'all' } = {}) {
       const text = String(query || '').trim().slice(0, 200);
       if (!text) return [];
-      return list('Items', { SearchTerm: text, IsMissing: false, IncludeItemTypes: titlesOnly ? 'Movie,Series' : 'Movie,Series,Episode', Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }, { complete: false });
+      const types = type === 'playlist' ? ['Playlist'] : titlesOnly ? ['Movie', 'Series'] : ['Movie', 'Series', 'Episode'];
+      if (type === 'all') types.push('Playlist');
+      return list('Items', { SearchTerm: text, IsMissing: false, IncludeItemTypes: types.join(','), Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }, { complete: false });
+    },
+    async playlistItems(id) {
+      return list(`Playlists/${jellyfinId(id)}/Items`, {}, { playlist: true });
     },
     async seasons(seriesId) {
       const entries = await list(`Shows/${jellyfinId(seriesId)}/Seasons`, {}, { paginated: false });

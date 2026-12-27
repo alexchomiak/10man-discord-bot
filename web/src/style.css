@@ -268,6 +268,10 @@
 .youtube-search-form{display:flex;gap:9px;margin-bottom:14px}
 .youtube-search-modal .youtube-search-form input{display:block;flex:1;min-width:0;height:48px;margin:0;padding:0 13px;border:1px solid #415264;border-radius:8px;background:#0d1621;color:#f0f5f8;font-size:16px}
 .youtube-search-form .primary-button{height:48px;min-height:48px;align-self:stretch}
+.search-filters{display:flex;gap:6px;margin:0 0 12px}
+.search-filters button{padding:8px 14px;border-radius:18px;background:#263544;color:#dce6ef;border:1px solid #415264;font:inherit;font-size:13px;cursor:pointer}
+.search-filters button[aria-pressed=true]{background:#d9ff60;color:#172012;border-color:transparent;font-weight:700}
+.search-filters button:hover{border-color:#d9ff60}
 .search-results{min-height:120px;overflow:auto;overscroll-behavior:contain;padding-right:3px}
 .search-state{padding:24px 8px;color:#aab9c7;font-size:14px;text-align:center}
 .search-result{display:grid;grid-template-columns:136px minmax(0,1fr) auto;align-items:center;gap:14px;padding:12px 3px;border-top:1px solid #344253}

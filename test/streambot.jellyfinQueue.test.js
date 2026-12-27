@@ -95,3 +95,13 @@ test('play-batch routes mapped library items through scoped Jellyfin playback', 
   assert.equal(manager.voiceLink.pipeline.enqueue[0].sourceInput, 'jellyfin:' + itemId);
   assert.doesNotMatch(JSON.stringify(result.results), /secret|private/);
 });
+
+test('Jellyfin playlists enter the queue in saved order and audio requires music mode', async () => {
+  const { catalog, manager, control, payload } = setup({ id: itemId, type: 'Playlist' });
+  catalog.playlistItems = async () => [episode('b'.repeat(32), 'Second'), { ...episode('c'.repeat(32), 'First'), type: 'Audio' }];
+  assert.equal((await control.execute('queue-jellyfin', payload)).ok, false);
+  assert.equal(manager.voiceLink.pipeline.enqueue.length, 0);
+  manager.musicMode = true;
+  assert.equal((await control.execute('queue-jellyfin', payload)).ok, true);
+  assert.deepEqual(manager.voiceLink.pipeline.enqueue.map(x => x.title), ['Second', 'First']);
+});

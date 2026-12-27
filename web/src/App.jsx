@@ -645,7 +645,7 @@ function WorkerCard({ worker, guildId, guilds, channels, action, searchYoutube, 
       <button className="text-button manual" onClick={() => onModal({ kind: 'channel', worker, guildId, guilds })} disabled={!canControl}>Use IDs</button>
     </div>}
     {searchOpen && createPortal(<YoutubeSearchModal workerName={worker.profile?.displayName || worker.id}
-      close={() => setSearchOpen(false)} search={(query, page) => searchYoutube(worker.id, query, page)} add={playSource} />, document.body)}
+      close={() => setSearchOpen(false)} search={(query, page, type) => searchYoutube(worker.id, query, page, type)} add={playSource} />, document.body)}
     {jellyfinOpen && createPortal(<JellyfinBrowser workerName={worker.profile?.displayName || worker.id}
       artworkAuth={artworkAuth} close={() => setJellyfinOpen(false)} browse={params => browseJellyfin(worker.id, params)} add={queueJellyfin} />, document.body)}
     {modeTarget !== null && createPortal(<ModeSwitchModal target={modeTarget} current={musicMode} busy={busy} available={worker.online}
@@ -730,7 +730,7 @@ function ClearQueueModal({ count, close, confirm }) {
 function SearchThumbnail({ result }) {
   const [failed, setFailed] = useState(0);
   const fallback = `https://i.ytimg.com/vi/${result.id}/hqdefault.jpg`;
-  if (failed > 1) return <div className="search-thumb-placeholder" aria-hidden="true">▶</div>;
+  if (failed > 1 || (result.type === 'playlist' && (failed || !result.thumbnail))) return <div className="search-thumb-placeholder" aria-hidden="true">▶</div>;
   return <img src={failed ? fallback : result.thumbnail} alt="" loading="eager" referrerPolicy="no-referrer"
     onError={() => setFailed(previous => result.thumbnail === fallback ? 2 : previous + 1)} />;
 }
@@ -740,6 +740,7 @@ function YoutubeSearchModal({ workerName, close, search, add }) {
   const [results, setResults] = useState(null);
   const [loading, setLoading] = useState(false);
   const [page, setPage] = useState(1);
+  const [type, setType] = useState('all');
   const [activeQuery, setActiveQuery] = useState('');
   const [hasMore, setHasMore] = useState(false);
   const [adding, setAdding] = useState(null);
@@ -752,13 +753,15 @@ function YoutubeSearchModal({ workerName, close, search, add }) {
     document.addEventListener('keydown', onKey);
     return () => { document.body.style.overflow = previous; document.removeEventListener('keydown', onKey); };
   }, [close]);
-  const submit = async event => {
+  const submit = async (event, filter = type) => {
     event.preventDefault();
-    if (loading || query.trim().length < 2) return;
+    if (loading) return;
+    setType(filter); setHasMore(false);
+    if (query.trim().length < 2) { setResults(null); return; }
     setLoading(true); setError(''); setResults(null); setAdded([]);
     try {
-      const found = (await search(query.trim(), 1)).results || [];
-      setResults(found); setPage(1); setActiveQuery(query.trim()); setHasMore(found.length === 10);
+      const { results: found = [], hasMore } = await search(query.trim(), 1, filter);
+      setResults(found); setPage(1); setActiveQuery(query.trim()); setHasMore(hasMore ?? found.length === 10);
     }
     catch (failure) { setError(failure.message || 'Search failed.'); }
     finally { setLoading(false); }
@@ -768,12 +771,12 @@ function YoutubeSearchModal({ workerName, close, search, add }) {
     setLoading(true); setError('');
     try {
       const nextPage = page + 1;
-      const found = (await search(activeQuery, nextPage)).results || [];
+      const { results: found = [], hasMore: more } = await search(activeQuery, nextPage, type);
       setResults(previous => {
         const seen = new Set(previous.map(result => result.id));
         return [...previous, ...found.filter(result => !seen.has(result.id))];
       });
-      setPage(nextPage); setHasMore(found.length === 10 && nextPage < 20);
+      setPage(nextPage); setHasMore((more ?? found.length === 10) && nextPage < 20);
     } catch (failure) { setError(failure.message || 'Could not load more results.'); }
     finally { setLoading(false); }
   };
@@ -788,22 +791,27 @@ function YoutubeSearchModal({ workerName, close, search, add }) {
       <div className="search-modal-header"><div><div className="eyebrow">ADD TO {workerName.toUpperCase()}</div><h2 id="youtube-search-title">Search YouTube</h2></div>
         <button type="button" className="search-close" aria-label="Close search" onClick={close}>×</button></div>
       <form className="youtube-search-form" onSubmit={submit}>
-        <input aria-label="Search YouTube" autoFocus value={query} maxLength="120" onChange={event => setQuery(event.target.value)} placeholder="Search videos, songs, or artists" />
+        <input aria-label="Search YouTube" autoFocus value={query} maxLength="120" onChange={event => setQuery(event.target.value)} placeholder="Search videos, artists, or playlists" />
         <button className="primary-button" disabled={loading || query.trim().length < 2} type="submit">{loading ? 'Searching…' : 'Search'}</button>
       </form>
+      <div className="search-filters" role="group" aria-label="Result type">
+        {Object.entries({ all: 'All', 'static-content': 'Videos', playlist: 'Playlists' }).map(([key, label]) =>
+          <button key={key} type="button" disabled={loading} aria-pressed={type === key}
+            onClick={event => void submit(event, key)}>{label}</button>)}
+      </div>
       <div className="search-results" aria-live="polite">
         {error && <p className="search-state error-note">{error}</p>}
         {loading && !results && <p className="search-state">Searching YouTube…</p>}
-        {results && !results.length && <p className="search-state">No videos found. Try another search.</p>}
+        {results && !results.length && <p className="search-state">No results found. Try another search.</p>}
         {results?.map(result => <div className="search-result" key={result.id}>
           <SearchThumbnail result={result} />
-          <div className="search-result-copy"><strong>{result.title}</strong><small>YouTube{result.durationSec ? ` · ${fmt(result.durationSec)}` : ''}</small>
+          <div className="search-result-copy"><strong>{result.title}</strong><small>{result.type === 'playlist' ? 'Playlist' : 'Video'}{result.durationSec ? ` · ${fmt(result.durationSec)}` : ''}</small>
             {result.description && <p>{result.description}</p>}</div>
           <button type="button" className="secondary-button search-add" disabled={!!adding || added.includes(result.id)} onClick={() => void addResult(result)}>
-            {added.includes(result.id) ? 'Added' : adding === result.id ? 'Adding…' : 'Add to queue'}</button>
+            {added.includes(result.id) ? 'Added' : adding === result.id ? 'Adding…' : result.type === 'playlist' ? 'Queue playlist' : 'Add to queue'}</button>
         </div>)}
         {results && hasMore && <button type="button" className="secondary-button search-more" disabled={loading} onClick={() => void loadMore()}>
-          {loading ? 'Loading…' : 'Load 10 more results'}</button>}
+          {loading ? 'Loading…' : 'Load more results'}</button>}
       </div>
     </section>
   </div>;
@@ -879,12 +887,12 @@ function JellyfinBrowser({ workerName, close, browse, add, artworkAuth }) {
   return <div className="modal-backdrop search-backdrop" onMouseDown={close}>
     <section ref={dialog} className="modal youtube-search-modal jellyfin-modal" role="dialog" aria-modal="true" aria-labelledby="jellyfin-title" onMouseDown={event => event.stopPropagation()}>
       <div className="search-modal-header"><div><div className="eyebrow">ADD TO {workerName.toUpperCase()}</div><h2 id="jellyfin-title">Jellyfin library</h2></div><button type="button" className="search-close" aria-label="Close Jellyfin library" onClick={close}>×</button></div>
-      <form className="youtube-search-form" onSubmit={search}><input autoFocus aria-label="Search Jellyfin" value={query} maxLength="120" onChange={event => setQuery(event.target.value)} placeholder="Search movies or series" /><button className="primary-button" type="submit" disabled={loading || !query.trim()}>Search</button></form>
+      <form className="youtube-search-form" onSubmit={search}><input autoFocus aria-label="Search Jellyfin" value={query} maxLength="120" onChange={event => setQuery(event.target.value)} placeholder="Search movies, series, or playlists" /><button className="primary-button" type="submit" disabled={loading || !query.trim()}>Search</button></form>
       {path.length > 0 && <nav className="jellyfin-breadcrumbs" aria-label="Library location"><button type="button" className="text-button" disabled={loading} onClick={() => void load({ q: searchedQuery }, [])}>Search results</button>{path.map((part, index) => <React.Fragment key={index}><span aria-hidden="true">/</span><button type="button" className="text-button" disabled={loading || index === path.length - 1} aria-current={index === path.length - 1 ? 'page' : undefined} onClick={() => void load(part.params, path.slice(0, index + 1))}>{part.title}</button></React.Fragment>)}</nav>}
       <div className={`search-results jellyfin-results ${path.length > 1 ? 'jellyfin-episodes' : 'jellyfin-posters'}`} aria-live="polite" aria-busy={loading}>
         {error && <p className="search-state error-note" role="alert">{error}</p>}
         {loading && <p className="search-state">Loading library…</p>}
-        {!loading && items === null && !error && <p className="search-state">Search your library to find movies and series.</p>}
+        {!loading && items === null && !error && <p className="search-state">Search your library to find movies, series, and playlists.</p>}
         {items?.length === 0 && <p className="search-state">No items found. Try another search.</p>}
         {items?.map(item => {
           const type = item.type.toLowerCase();
@@ -895,7 +903,7 @@ function JellyfinBrowser({ workerName, close, browse, add, artworkAuth }) {
               {type === 'season' && <button className="jellyfin-queue-overlay" disabled={!!adding || added.includes(item.id)} onClick={() => void queue(item)}>{added.includes(item.id) ? 'Added' : adding === item.id ? 'Adding…' : '＋ Queue season'}</button>}
             </div>
             <div className="jellyfin-copy"><strong>{item.title}</strong><small>{[type === 'episode' && `S${item.seasonNumber ?? '?'} · E${item.episodeNumber ?? '?'}`, item.year, item.durationSec && fmt(item.durationSec), item.type].filter(Boolean).join(' · ')}</small>{type === 'episode' && item.overview && <p>{item.overview}</p>}
-            {!navigable && <button className="secondary-button" disabled={!!adding || added.includes(item.id)} onClick={() => void queue(item)}>{added.includes(item.id) ? 'Added' : adding === item.id ? 'Adding…' : 'Add to queue'}</button>}</div>
+            {!navigable && <button className="secondary-button" disabled={!!adding || added.includes(item.id)} onClick={() => void queue(item)}>{added.includes(item.id) ? 'Added' : adding === item.id ? 'Adding…' : type === 'playlist' ? 'Queue playlist' : 'Add to queue'}</button>}</div>
           </article>;
         })}
       </div>
@@ -954,7 +962,7 @@ function PublicWorkerPage() {
       return null;
     } finally { setBusy(false); }
   };
-  const searchYoutube = async (_workerId, query, page = 1) => api(null, `/api/public/${publicId}/search?q=${encodeURIComponent(query)}&page=${page}`);
+  const searchYoutube = async (_workerId, query, page = 1, type = 'all') => api(null, `/api/public/${publicId}/search?q=${encodeURIComponent(query)}&page=${page}&type=${type}`);
   const browseJellyfin = (_workerId, params) => api(null, `/api/public/${publicId}/jellyfin?${new URLSearchParams(params)}`);
   const current = worker?.status?.current;
   const auroraItem = current?.isFiller
@@ -1029,7 +1037,7 @@ function AdminApp() {
     finally { setBusy(previous => ({ ...previous, [workerId]: false })); }
   };
   const browseJellyfin = (workerId, params) => api(answer, `/api/workers/${encodeURIComponent(workerId)}/jellyfin?${new URLSearchParams(params)}`);
-  const searchYoutube = async (workerId, query, page = 1) => api(answer, `/api/workers/${encodeURIComponent(workerId)}/search?q=${encodeURIComponent(query)}&page=${page}`);
+  const searchYoutube = async (workerId, query, page = 1, type = 'all') => api(answer, `/api/workers/${encodeURIComponent(workerId)}/search?q=${encodeURIComponent(query)}&page=${page}&type=${type}`);
   const scheduleRequest = async (route, options = {}, quiet = false) => {
     if (!route) { toast.error(options.error); return null; }
     try { const result = await api(answer, route, options); if (options.method === 'POST' && !quiet) toast.success('Schedule created.'); if (options.method === 'PUT' && !quiet) toast.success('Schedule updated.'); if (options.method === 'DELETE') toast.success(result.deleted ? 'Schedule deleted.' : 'Schedule cancelled.'); return result; }
