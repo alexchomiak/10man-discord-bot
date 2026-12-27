@@ -244,3 +244,54 @@ test('discovered streaming scope keeps schedules home-only and checks both move 
   assert.deepEqual(await invoke('stream-schedules', { workerId: 'one' }), { schedules: [] });
   await assert.rejects(invoke('schedule-stream', { workerId: 'one', guildId: external, channelId }), /home server/);
 });
+
+test('combined content search keeps private metadata out of results and resolves scoped links for playback', async () => {
+  const { createControlTool } = require('../src/botMcpControl');
+  const channelId = '234567890123456789', itemId = 'f'.repeat(32);
+  const target = { guildId, channelId, workerId: 'one' };
+  const calls = [];
+  let time = 0;
+  const options = {
+    allowedGuildIds: [guildId], origin: 'https://discord.example', now: () => time,
+    youtube: async () => [{ id: 'abcdefghijk', title: 'Clip', durationSec: 90,
+      description: 'Details https://youtu.be/abcdefghijk', thumbnail: 'private' }],
+    jellyfin: { enabled: true, search: async () => [
+      { type: 'Series', id: 'a'.repeat(32), title: 'Show' },
+      { type: 'Episode', id: itemId, title: 'Pilot', seriesTitle: 'Show', year: 2020,
+        seasonNumber: 1, episodeNumber: 1, durationSec: 600, overview: 'Story https://private/api?ApiKey=secret' }
+    ] },
+    broker: { getWorker: () => ({ capabilities: ['queue-jellyfin', 'scoped-playback', 'scoped-queue-management'],
+      status: { guildId, channelId, inChannel: true, alive: true } }),
+      request: async (op, data) => { calls.push([op, data]); return { ok: true, detail: { queued: true } }; } }
+  };
+  const { createContentSearch } = require('../src/botMcpContent');
+  const content = createContentSearch(options);
+  const tool = createControlTool(createScheduleTools({ ...options, content }));
+  const run = (command, args, subject = 'owner') => tool.handler({ command, arguments: args }, { subject });
+  const result = await content.tool.handler({ query: 'show' }, { subject: 'owner' });
+  assert.doesNotMatch(JSON.stringify(result), /youtube|jellyfin|private|secret|abcdefghijk|ffffffff/i);
+  const [clip, pilot] = result.query_results;
+  for (const { url } of result.query_results) assert.match(url, /^https:\/\/discord\.example\/content\/[a-f0-9-]{36}$/);
+  assert.deepEqual(clip, { title: 'Clip', description: 'Details', durationSec: 90, url: clip.url });
+  assert.deepEqual(pilot, { title: 'Pilot', description: 'Story', durationSec: 600, url: pilot.url,
+    year: 2020, seriesTitle: 'Show', seasonNumber: 1, episodeNumber: 1 });
+  await run('queue', { ...target, source: pilot.url });
+  assert.equal(calls[0][0], 'queue-jellyfin');
+  assert.equal(calls[0][1].itemId, itemId);
+  const direct = 'https://www.youtube.com/watch?v=abcdefghijk';
+  await run('play', { ...target, sources: [pilot.url, clip.url, 'slug'] });
+  assert.deepEqual(calls[1][1].sources, [{ itemId }, direct, 'slug']);
+  await assert.rejects(run('queue', { ...target, source: pilot.url }, 'other'), /expired/);
+  await assert.rejects(run('play', { ...target, source: clip.url + '?bad' }), /expired/);
+  time = 1800000 - 1;
+  await run('play', { ...target, source: clip.url });
+  assert.equal(calls[2][1].source, direct);
+  time++;
+  await assert.rejects(run('queue', { ...target, sources: ['slug', clip.url] }), /expired/);
+  assert.equal(calls.length, 3);
+  options.youtube = async () => { throw Error('secret'); };
+  const search = createContentSearch(options).tool.handler;
+  assert.equal((await search({ query: 'show' })).query_results.length, 1);
+  options.jellyfin.search = options.youtube;
+  await assert.rejects(search({ query: 'show' }), /Content search is unavailable/);
+});

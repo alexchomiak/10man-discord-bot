@@ -61,7 +61,7 @@ test('OAuth discovery, scoped authentication and validation gate MCP tool execut
   assert.equal(executions, 1);
 });
 
-test('configured MCP publishes exactly discord-control and its supported subcommands', async () => {
+test('configured MCP publishes standalone search-content and discord-control', async () => {
   const { Readable } = require('node:stream');
   const resource = 'https://bot.example/mcp';
   const mcp = configureBotMcp({
@@ -83,7 +83,11 @@ test('configured MCP publishes exactly discord-control and its supported subcomm
     end(body) { response = JSON.parse(body); }
   });
   assert.equal(handled, true);
-  assert.deepEqual(response.result.tools.map(tool => tool.name), ['discord-control']);
+  assert.deepEqual(response.result.tools.map(tool => tool.name), ['discord-control', 'search-content']);
+  const search = response.result.tools[1];
+  assert.equal(search.annotations.readOnlyHint, true);
+  assert.deepEqual(search.inputSchema.required, ['query']);
+  assert.deepEqual(Object.keys(search.inputSchema.properties), ['query']);
   assert.deepEqual(response.result.tools[0].inputSchema.properties.command.enum, [
     'list', 'party-create', 'move', 'party-split',
     'search-members', 'set-member-nickname', 'disconnect-member', 'list-roles', 'move-role', 'create-role', 'edit-role', 'delete-role', 'assign-role', 'remove-role',

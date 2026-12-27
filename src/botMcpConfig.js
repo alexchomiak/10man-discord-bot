@@ -5,6 +5,7 @@ const { createVoiceTools } = require('./botMcpVoice');
 const { createAdminTools } = require('./botMcpAdmin');
 const { createNicknameTool } = require('./botMcpNickname');
 const { createScheduleTools } = require('./botMcpSchedules');
+const { createContentSearch } = require('./botMcpContent');
 const { createControlTool } = require('./botMcpControl');
 const { PermissionFlagsBits } = require('discord.js');
 const { PartyError } = require('./partyManager');
@@ -122,6 +123,10 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
     if (matches.length !== 1) throw new PartyError('The selected worker could not identify a single accessible voice channel for you. Check its server access or supply guildId and channelId.');
     return matches[0];
   }
+  const resourceUrl = controlOnly ? null : httpsUrl(env.MCP_RESOURCE_URL);
+  const jellyfin = createJellyfinCatalog({ baseUrl: env.JELLYFIN_BASE_URL || '', apiKey: env.JELLYFIN_API_KEY || '',
+    userId: env.JELLYFIN_USER_ID || '', ...(fetchImpl ? { fetchImpl } : {}) });
+  const content = resourceUrl && createContentSearch({ origin: resourceUrl.origin, jellyfin });
   const tool = createControlTool([
       ...createVoiceTools({ getClient, partyManager, guildIds: [guildId], userId, dotId: controlOnly ? undefined : env.DOT_DISCORD_USER_ID }),
       ...createAdminTools({ ...discordAdmin,
@@ -138,20 +143,18 @@ function configureBotMcp({ env = process.env, getClient, partyManager, broker, s
         return { operatorUserId: userId, operatorGuildId: selectedGuildId, operatorChannelId: channelId };
       },
         canUseChannel, lobbyId: partyManager.config.partyLobbyChannelId,
-        jellyfin: createJellyfinCatalog({ baseUrl: env.JELLYFIN_BASE_URL || '', apiKey: env.JELLYFIN_API_KEY || '',
-          userId: env.JELLYFIN_USER_ID || '', ...(fetchImpl ? { fetchImpl } : {}) }),
+        jellyfin, content,
         shareTvBase: env.SHARETV_BASE, shareTvApiKey: env.SHARETV_API_KEY,
         shareTvCatalogPath: env.SHARETV_MCP_CATALOG_PATH })
     ]);
   if (controlOnly) return tool;
-  const resourceUrl = httpsUrl(env.MCP_RESOURCE_URL);
   const authenticate = createOAuthIntrospectionAuthenticator({
     resource: resourceUrl.href, introspectionUrl: env.MCP_OAUTH_INTROSPECTION_URL,
     issuer: env.MCP_OAUTH_ISSUER,
     clientId: env.MCP_OAUTH_CLIENT_ID, clientSecret: env.MCP_OAUTH_CLIENT_SECRET,
     subject: env.MCP_OAUTH_SUBJECT, scope, fetchImpl
   });
-  return createBotMcp({ authenticate, resourceUrl: resourceUrl.href, authorizationServers: [env.MCP_OAUTH_ISSUER], scope, tools: [tool] });
+  return createBotMcp({ authenticate, resourceUrl: resourceUrl.href, authorizationServers: [env.MCP_OAUTH_ISSUER], scope, tools: [tool, content.tool] });
 }
 
 module.exports = { configureBotMcp };

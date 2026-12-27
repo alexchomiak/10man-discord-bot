@@ -2,8 +2,10 @@
 const { getShareTvScheduleHint } = require('./streambot/sources');
 const { PartyError } = require('./partyManager');
 const { isJellyfinId } = require('./jellyfinCatalog');
+const { display } = require('./botMcpContent');
 const ID = /^\d{17,20}$/;
-function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds?.[0], listWorkerChannels, canUseChannel, currentVoice, voiceGuard, lobbyId, jellyfin, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
+function createScheduleTools({ broker, schedules, allowedGuildIds = [], scheduleGuildId = allowedGuildIds?.[0], listWorkerChannels, canUseChannel, currentVoice, voiceGuard, lobbyId, jellyfin, content, shareTvBase, shareTvApiKey, shareTvCatalogPath, fetchImpl = fetch }) {
+  const resolve = (value, principal) => content ? content.resolve(value, principal) : value.trim();
   const allowed = new Set(allowedGuildIds || []);
   const inScope = id => allowedGuildIds === null || allowed.has(id);
   const guild = id => { if (!ID.test(id || '') || !inScope(id)) throw new Error('Server is outside MCP access.'); };
@@ -38,7 +40,7 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
     const capability = operation === 'queue-jellyfin' ? operation
       : ['play-batch', 'queue-list', 'reorder', 'remove-queued-batch'].includes(operation) ? 'scoped-queue-management'
         : ['play', 'toggle-music-mode'].includes(operation) ? 'scoped-playback' : 'scoped-stream-control';
-    if (!current.capabilities?.includes(capability)) throw new PartyError(operation === 'queue-jellyfin' ? 'Jellyfin is unavailable on this worker.' : 'Rebuild this worker before using MCP playback controls.');
+    if (!current.capabilities?.includes(capability)) throw new PartyError(operation === 'queue-jellyfin' && !args.source ? 'Jellyfin is unavailable on this worker.' : 'Rebuild this worker before using MCP playback controls.');
     const joiningIdle = (operation === 'join' || allowIdle) && !current.status?.inChannel && current.status?.alive !== true;
     if (joiningIdle && !current.capabilities?.includes('scoped-stream-control')) throw new PartyError('Rebuild this worker before using MCP playback controls.');
     const moving = operation === 'join' && !joiningIdle && current.status?.alive && current.status?.inChannel &&
@@ -61,13 +63,16 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
       const items = (result.status.queue || []).filter(item => !item.isFiller);
       const offset = Number(args.offset || 0), limit = Number(args.limit || 50);
       return { total: items.length, offset, items: items.slice(offset, offset + limit).map(item => ({
-        id: item.id || item.queueId, title: /^https?:/i.test(item.title || '') ? 'Media item' : String(item.title || 'Media item').slice(0, 300),
+        id: item.id || item.queueId, title: /^https?:/i.test(item.title || '') ? 'Media item' : display(item.title, 300) || 'Media item',
         durationSec: item.durationSec ?? null
       })) };
     }
     if (operation === 'reorder' && result?.ok !== true && result?.message === 'Queue changed; refresh and try again.') return { ok: false, error: 'Queue changed; refresh queue-list and try again.' };
     if (operation === 'remove-queued-batch') return { ok: result?.ok === true, results: (result?.results || []).map(item => ({ id: item.id, ok: item.ok === true })) };
     if (operation === 'play-batch') return { ok: result?.ok === true, results: (result?.results || result?.detail?.results || []).map(item => ({ index: item.index, ok: item.ok === true, ...(item.processed === false ? { processed: false } : {}) })) };
+    if (operation === 'queue-jellyfin' && args.source) return result?.ok
+      ? { ok: true, accepted: true, queued: result.detail?.queued === true }
+      : { ok: false, accepted: false, queued: false, error: 'Worker rejected the operation. Check its active voice destination and configuration.' };
     if (operation === 'queue-jellyfin' && result?.ok) return { ok: true, count: result.detail?.count ?? 1 };
     if (operation === 'queue-jellyfin') return { ok: false, error: result?.detail?.reason === 'queue-limit'
       ? 'This selection exceeds the worker’s remaining queue capacity.' : result?.detail?.reason === 'jellyfin-lookup'
@@ -94,14 +99,16 @@ function createScheduleTools({ broker, schedules, allowedGuildIds = [], schedule
       command === 'play' ? 'Play exactly one of source or sources (ordered array, max 10), joining an idle worker if needed.' : 'Queue exactly one of source or sources (ordered array, max 10) on an already joined worker.',
       { workerId: text, guildId: text, channelId: text, source: text,
         sources: { type: 'array', items: text, minItems: 1, maxItems: 10 } },
-      ['workerId', 'guildId', 'channelId'], async args => {
+      ['workerId', 'guildId', 'channelId'], async (args, principal) => {
         if ((args.source !== undefined) === (args.sources !== undefined)) throw new PartyError('Provide source or sources, exclusively.');
         if (args.sources !== undefined) {
           if (!Array.isArray(args.sources) || !args.sources.length || args.sources.length > 10 || args.sources.some(value => typeof value !== 'string' || !value.trim() || value.length > 2048)) throw new PartyError('Provide 1–10 media sources.');
-          return activePlayback(args, 'play-batch', { sources: args.sources.map(value => value.trim()) }, command === 'play');
+          return activePlayback(args, 'play-batch', { sources: args.sources.map(value => resolve(value, principal)) }, command === 'play');
         }
         if (typeof args.source !== 'string' || !args.source.trim() || args.source.length > 2048) throw new PartyError('Enter a media URL or ShareTV slug.');
-        return activePlayback(args, 'play', { source: args.source.trim() }, command === 'play');
+        const source = resolve(args.source, principal);
+        if (typeof source === 'object') return activePlayback(args, 'queue-jellyfin', source, command === 'play');
+        return activePlayback(args, 'play', { source }, command === 'play');
       })),
     tool('queue-list', 'Read-only: list waiting queue IDs and titles. offset and limit are decimal strings, default 0 and 50; maximum limit 100.',
       { workerId: text, guildId: text, channelId: text, offset: { type: 'string', pattern: '^\\d{1,4}$' }, limit: { type: 'string', pattern: '^\\d{1,3}$' } },

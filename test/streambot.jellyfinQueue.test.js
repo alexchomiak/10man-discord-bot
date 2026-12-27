@@ -87,3 +87,11 @@ test('free-text source resolution cannot invoke the worker Jellyfin catalog', as
   assert.equal(result.available, false);
   assert.match(result.note, /catalog/);
 });
+
+test('play-batch routes mapped library items through scoped Jellyfin playback', async () => {
+  const { manager, control, payload } = setup();
+  const result = await control.execute('play-batch', { ...payload, sources: [{ itemId }], deadline: Date.now() + 10000 });
+  assert.equal(result.ok, true);
+  assert.equal(manager.voiceLink.pipeline.enqueue[0].sourceInput, 'jellyfin:' + itemId);
+  assert.doesNotMatch(JSON.stringify(result.results), /secret|private/);
+});

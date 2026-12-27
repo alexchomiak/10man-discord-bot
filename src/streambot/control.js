@@ -324,7 +324,9 @@ class StreamControl {
       }
       case 'play-batch': {
         if (!Array.isArray(payload.sources) || !payload.sources.length || payload.sources.length > 10 ||
-            payload.sources.some(source => typeof source !== 'string' || !source.trim() || source.length > 2048) ||
+            payload.sources.some(source => typeof source === 'string'
+              ? !source.trim() || source.length > 2048
+              : !isJellyfinId(source?.itemId)) ||
             !payload.expectedVoice || !Number.isFinite(payload.deadline)) return this._result(false, 'Invalid batch.');
         const results = [];
         let expectedVoice = { ...payload.expectedVoice, deadline: payload.deadline };
@@ -336,7 +338,12 @@ class StreamControl {
             continue;
           }
           let result;
-          try { result = await this.execute('play', { ...payload, source: payload.sources[index], expectedVoice }); }
+          const source = payload.sources[index];
+          try {
+            result = typeof source === 'string'
+              ? await this.execute('play', { ...payload, source, expectedVoice })
+              : await this.execute('queue-jellyfin', { ...payload, itemId: source.itemId, expectedVoice });
+          }
           catch { result = { ok: false }; }
           results.push({ index, ok: result.ok, queued: result.detail?.queued === true,
             ...(!result.ok ? { error: 'Source could not be queued.' } : {}) });
