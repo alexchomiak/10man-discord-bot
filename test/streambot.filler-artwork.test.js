@@ -436,3 +436,20 @@ test('a bass return after a buildup launches one larger wave, with a cooldown', 
   assert.equal(at(45, 3), 0);
   assert(at(45, 4) > 90);
 });
+
+test('overlapping kick and drop waves never darken as bass increases', () => {
+  const { lightMapFilter } = require('../src/streambot/musicSky');
+  const input = Buffer.alloc(32 * 4);
+  for (const [i, bass] of [0, 120, 180, 255].entries()) input[i * 32] = bass;
+  for (const effects of ['performance', 'balanced', 'ultra']) {
+    // Freeze the moving aurora to isolate the change in bass intensity.
+    const filter = 'setpts=0,' + lightMapFilter(effects);
+    const output = execFileSync('ffmpeg', ['-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'gray',
+      '-s', '32x1', '-r', '24', '-i', 'pipe:0', '-vf', filter, '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'], { input });
+    const size = output.length / 4;
+    assert(output.subarray(-size).some(value => value > 230), effects);
+    for (let i = size; i < output.length; i++) {
+      if (output[i] < output[i - size]) assert.fail(effects + ' darkened at pixel ' + i % size);
+    }
+  }
+});

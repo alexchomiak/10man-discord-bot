@@ -30,7 +30,7 @@ test('yt-dlp failure falls back to a browser playable page', async () => {
 
 test('headless browser captures HTML5 video into a playable local WebM feed',
   { skip: !fs.existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome') &&
-      !fs.existsSync('/usr/bin/chromium-headless-shell') }, async t => {
+      !fs.existsSync(process.env.STREAMBOT_BUNDLED_BROWSER || '/usr/bin/chromium-headless-shell') }, async t => {
     const fixture = `<!doctype html><video width="320" height="180" autoplay playsinline></video>
 <script>
 const canvas = document.createElement('canvas');
@@ -137,7 +137,7 @@ document.querySelector('video').play();
 
 test('browser video without audio still produces both tracks for the Discord feeder',
   { skip: !fs.existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome') &&
-      !fs.existsSync('/usr/bin/chromium-headless-shell') }, async t => {
+      !fs.existsSync(process.env.STREAMBOT_BUNDLED_BROWSER || '/usr/bin/chromium-headless-shell') }, async t => {
     const fixture = `<!doctype html><video width="320" height="180" autoplay playsinline></video>
 <script>
 const canvas = document.createElement('canvas');

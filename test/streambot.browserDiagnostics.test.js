@@ -109,3 +109,17 @@ test('browser User-Agent config trims values, defaults empty, rejects header con
     assert.throws(() => parseBrowserUserAgent(value), /STREAMBOT_BROWSER_USER_AGENT/);
   }
 });
+
+test('full Docker browser stays headless for probes and respects explicit overrides', () => {
+  const { browserOptions } = require('../src/streambot/browserStream');
+  const previous = process.env.STREAMBOT_BUNDLED_BROWSER;
+  try {
+    process.env.STREAMBOT_BUNDLED_BROWSER = '/usr/bin/chromium';
+    assert.equal(browserOptions().executablePath, '/usr/bin/chromium');
+    assert.equal(browserOptions().headless, true);
+    assert.equal(browserOptions({ browserPath: '/custom' }).executablePath, '/custom');
+  } finally {
+    if (previous === undefined) delete process.env.STREAMBOT_BUNDLED_BROWSER;
+    else process.env.STREAMBOT_BUNDLED_BROWSER = previous;
+  }
+});

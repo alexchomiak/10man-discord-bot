@@ -50,14 +50,20 @@ ENV NODE_ENV=production
 # Core: everything the bot needs on any arch.
 # Intel Media Driver supports modern Intel graphics, including Arc. It is
 # x86-only, so installation is best-effort for arm64 development builds.
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu ffmpeg fonts-dejavu-core libva2 vainfo curl jq openvpn wireguard-tools iproute2 unzip chromium-headless-shell \
+# Install exactly one browser. The full build can also run headless.
+ARG BROWSER_PACKAGE=chromium-headless-shell
+RUN case "$BROWSER_PACKAGE" in chromium-headless-shell) other=chromium ;; chromium) other=chromium-headless-shell ;; *) echo "Invalid BROWSER_PACKAGE" >&2; exit 1 ;; esac \
+  && printf '%s\n' 'path-exclude=/usr/share/man/*' 'path-exclude=/usr/share/doc/*' 'path-include=/usr/share/doc/*/copyright' > /etc/dpkg/dpkg.cfg.d/01-runtime-docs \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates gosu ffmpeg fonts-dejavu-core libva2 vainfo curl jq openvpn wireguard-tools iproute2 unzip "$BROWSER_PACKAGE" \
+  && test -x "/usr/bin/$BROWSER_PACKAGE" \
+  && test ! -x "/usr/bin/$other" \
   && { apt-get install -y --no-install-recommends intel-media-va-driver \
        || echo "skip: Intel VAAPI drivers unavailable on this architecture"; } \
   && rm -rf /var/lib/apt/lists/*
 
 # Intel's modern VAAPI backend.
-ENV LIBVA_DRIVER_NAME=iHD
+ENV LIBVA_DRIVER_NAME=iHD STREAMBOT_BUNDLED_BROWSER=/usr/bin/${BROWSER_PACKAGE}
 
 # yt-dlp is an EXTERNAL binary (not an npm package) used by the selfbot's
 # resolver (src/streambot/sources.js) to turn platform page URLs

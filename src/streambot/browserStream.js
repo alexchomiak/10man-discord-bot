@@ -10,7 +10,7 @@ const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 function browserOptions(config = {}) {
-  const executablePath = config.browserPath || (process.platform === 'linux' ? '/usr/bin/chromium-headless-shell' : undefined);
+  const executablePath = config.browserPath || process.env.STREAMBOT_BUNDLED_BROWSER || (process.platform === 'linux' ? '/usr/bin/chromium-headless-shell' : undefined);
   return {
     ...(executablePath ? { executablePath } : { channel: 'chrome' }),
     headless: true,

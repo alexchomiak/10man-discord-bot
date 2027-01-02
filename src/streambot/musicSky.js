@@ -108,24 +108,31 @@ function skyFilter({ stars, bursts }, width, height, fps) {
 
 // The audio scanline is expanded only at light-map resolution. The expensive
 // distance and ribbon math never runs on a full 1080p frame.
-function reactiveSky({ stars, bursts }, { width, height, fps, palette, effects }) {
-  const ultra = effects === 'ultra';
-  const w = ultra ? 224 : effects === 'performance' ? 96 : 144;
-  const tint = [0, 2, 4].map(i => parseInt(palette[0].slice(i, i + 2), 16) / 255);
+function lightMapFilter(effects) {
+  const w = effects === 'ultra' ? 224 : effects === 'performance' ? 96 : 144;
   const field = [
     'st(0,X*1920/W-496)', 'st(1,Y*1080/H-366)',
     'st(2,hypot(max(0,abs(ld(0))-378),max(0,abs(ld(1))-201))-24)',
     'st(3,p(3,0)/255)', 'st(4,p(4,0)/255)',
     'st(5,ld(1)-495-79*sin(X*9/W+T*0.66)-32*sin(X*17/W-T))',
     // Rim bloom, kick wave, drop echo, then a drifting midrange ribbon.
-    '12+(34+p(0,0)*0.72)*exp(-abs(ld(2))/49)' +
+    'st(6,12+(34+p(0,0)*0.72)*exp(-abs(ld(2))/49)' +
     '+65*(1-ld(3))*exp(-((ld(2)-ld(3)*260)^2)/1800)' +
     '+82*(1-ld(4))*exp(-((ld(2)-ld(4)*490)^2)/4000)' +
-    '+(20+p(1,0)*0.52+p(5,0)*0.07)*exp(-abs(ld(5))/68)'
+    '+(20+p(1,0)*0.52+p(5,0)*0.07)*exp(-abs(ld(5))/68))',
+    // geq wraps out-of-range 8-bit values before the blur. Roll highlights
+    // smoothly toward 255 while preserving the rest of the light map.
+    'if(lte(ld(6),207),ld(6),255-48*exp((207-ld(6))/48))'
   ].join(';');
+  return `pad=${w}:${w * 9 / 16}:0:0,geq=lum='${field}':i=nearest`;
+}
+
+function reactiveSky({ stars, bursts }, { width, height, fps, palette, effects }) {
+  const ultra = effects === 'ultra';
+  const tint = [0, 2, 4].map(i => parseInt(palette[0].slice(i, i + 2), 16) / 255);
   const size = ultra ? '960:540' : '640:360';
   return '[energy]split[map][treble];' +
-    `[map]pad=${w}:${w * 9 / 16}:0:0,geq=lum='${field}':i=nearest,gblur=sigma=0.9,format=gbrp,` +
+    `[map]${lightMapFilter(effects)},gblur=sigma=0.9,format=gbrp,` +
     `lutrgb=r='val*${tint[0]}':g='val*${tint[1]}':b='val*${tint[2]}',scale=${size}:flags=bilinear,format=yuv420p[light];` +
     `${loopTexture(stars, fps)},scroll=h=${0.009 / fps}:v=${0.037 / fps},split[stars][matte];` +
     "[matte]alphaextract[points];[treble]crop=1:1:2:0,lut=y='min(255,112+val*2)'," +
@@ -136,4 +143,4 @@ function reactiveSky({ stars, bursts }, { width, height, fps, palette, effects }
     (bursts ? fireworks(bursts, height, fps) : '');
 }
 
-module.exports = { createMusicSky, skyFilter, reactiveSky };
+module.exports = { createMusicSky, skyFilter, reactiveSky, lightMapFilter };
